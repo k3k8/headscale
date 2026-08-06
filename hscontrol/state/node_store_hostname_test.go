@@ -112,7 +112,7 @@ func TestPutNodeBumpCutsLabelToFitSuffix(t *testing.T) {
 	require.Equal(t, long[:60]+"-11", got[11])
 	require.True(
 		t,
-		isAutoDerivedGivenName(got[10], long),
+		isAutoDerivedGivenName(got[10], long, nil),
 		"a cut label still follows its hostname",
 	)
 }
@@ -459,7 +459,7 @@ func TestIsAutoDerivedGivenName(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, isAutoDerivedGivenName(tt.given, tt.hostname))
+			require.Equal(t, tt.want, isAutoDerivedGivenName(tt.given, tt.hostname, nil))
 		})
 	}
 }

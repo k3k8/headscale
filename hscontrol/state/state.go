@@ -48,7 +48,6 @@ import (
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
 	"tailscale.com/types/views"
-	"tailscale.com/util/dnsname"
 	"tailscale.com/util/set"
 	"tailscale.com/util/truncate"
 )
@@ -2326,7 +2325,7 @@ func (s *State) PatchNode(
 
 			switch {
 			case reset:
-				node.GivenName = dnsname.SanitizeHostname(node.Hostname)
+				node.GivenName = util.GivenNameFromHostinfo(node.Hostname, node.Hostinfo)
 			case p.Name != nil:
 				node.GivenName = *p.Name
 			}
@@ -4261,7 +4260,7 @@ func (s *State) applyAuthNodeUpdate(
 				node.DiscoKey = regData.DiscoKey
 			}
 
-			setHostname(node, params.Hostname)
+			setHostname(node, params.Hostname, hostinfo)
 			node.Hostinfo = hostinfo
 
 			// Preserve the node's live endpoints when the register request carried
@@ -4520,11 +4519,16 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 	nodeToRegister.IPv4 = ipv4
 	nodeToRegister.IPv6 = ipv6
 
-	// Seed GivenName from the sanitised raw hostname. [NodeStore.PutNode]
-	// bumps on collision and falls back to "node" if the sanitised
-	// result is empty (pure non-ASCII / punctuation input).
+	// Seed GivenName from the sanitised raw hostname, or the device model
+	// for a hostname that names nothing (iOS reports "localhost" for every
+	// device). [NodeStore.PutNode] bumps on collision and falls back to
+	// "node" if the sanitised result is empty (pure non-ASCII / punctuation
+	// input).
 	if nodeToRegister.GivenName == "" {
-		nodeToRegister.GivenName = dnsname.SanitizeHostname(nodeToRegister.Hostname)
+		nodeToRegister.GivenName = util.GivenNameFromHostinfo(
+			nodeToRegister.Hostname,
+			nodeToRegister.Hostinfo,
+		)
 	}
 
 	// New node - database first to get ID, then [NodeStore]
@@ -5692,7 +5696,7 @@ func (s *State) reregisterNodeWithPAK(
 				return authErr
 			}
 
-			setHostname(node, hostname)
+			setHostname(node, hostname, validHostinfo)
 
 			// TODO(kradalby): We should ensure we use the same hostinfo and node merge semantics
 			// when a node re-registers as we do when it sends a map request (UpdateNodeFromMapRequest).
@@ -6168,26 +6172,36 @@ func (s *State) PingDB(ctx context.Context) error {
 // admin-set name stays: the name only follows while it is still what the old
 // hostname gives (possibly with a "-N" collision bump). [NodeStore.UpdateNode]
 // bumps a name that collides.
-func setHostname(node *types.Node, hostname string) {
-	if hostname == node.Hostname {
-		return
+//
+// hi is the Hostinfo that comes with hostname. Call it before hi replaces
+// node.Hostinfo: the device model in both takes part in the name, see
+// [util.GivenNameFromHostinfo]. The model alone can change the name too: a
+// login brings no model, so an iOS node is "localhost" until its first map
+// request. It reports whether the name followed.
+func setHostname(node *types.Node, hostname string, hi *tailcfg.Hostinfo) bool {
+	name := util.GivenNameFromHostinfo(hostname, hi)
+	if hostname == node.Hostname &&
+		name == util.GivenNameFromHostinfo(node.Hostname, node.Hostinfo) {
+		return false
 	}
 
-	autoDerived := isAutoDerivedGivenName(node.GivenName, node.Hostname)
+	autoDerived := isAutoDerivedGivenName(node.GivenName, node.Hostname, node.Hostinfo)
 
 	node.Hostname = hostname
 	if autoDerived {
-		node.GivenName = dnsname.SanitizeHostname(hostname)
+		node.GivenName = name
 	}
+
+	return autoDerived
 }
 
 // isAutoDerivedGivenName reports whether given matches what
-// dnsname.SanitizeHostname(hostname) would produce, optionally with a
-// [NodeStore] collision-bump "-N" suffix ([bumpedLabel]). It is used to
+// [util.GivenNameFromHostinfo] would produce for hostname and hi, optionally
+// with a [NodeStore] collision-bump "-N" suffix ([bumpedLabel]). It is used to
 // detect whether a GivenName has been admin-renamed (in which case it must
 // not be overwritten by client-side hostname changes).
-func isAutoDerivedGivenName(given, hostname string) bool {
-	base := dnsname.SanitizeHostname(hostname)
+func isAutoDerivedGivenName(given, hostname string, hi *tailcfg.Hostinfo) bool {
+	base := util.GivenNameFromHostinfo(hostname, hi)
 	if given == base {
 		return true
 	}
@@ -6215,10 +6229,6 @@ func isAutoDerivedGivenName(given, hostname string) bool {
 func dnsMetadataChanged(previous, reported *tailcfg.Hostinfo) bool {
 	return reported != nil &&
 		(previous == nil || previous.Hostname != reported.Hostname || previous.OS != reported.OS)
-}
-
-func hasReportedHostnameChange(hostname string, reported *tailcfg.Hostinfo) bool {
-	return reported != nil && reported.Hostname != "" && reported.Hostname != hostname
 }
 
 // UpdateNodeFromMapRequest is the sync point where Hostinfo changes,
@@ -6342,15 +6352,22 @@ func (s *State) UpdateNodeFromMapRequest(
 
 		currentNode.ApplyPeerChange(&delta.peerChange)
 
+		// Only a change of the hostname, or of the device model that stands in
+		// for it, may re-derive GivenName. Before Hostinfo is replaced: the
+		// old one says what the name was derived from.
+		if newHostinfo != nil {
+			hostname := cmp.Or(newHostinfo.Hostname, currentNode.Hostname)
+			if setHostname(currentNode, hostname, newHostinfo) {
+				// Peers and the node itself learn the name, although neither
+				// reads the device model.
+				delta.peerHostinfoChanged = true
+				delta.dnsMetadataChanged = true
+			}
+		}
+
 		if hostinfoToStore {
 			// The snapshot outlives the request; deep-copy so its slices and NetInfo are never shared.
 			currentNode.Hostinfo = newHostinfo.Clone()
-		}
-
-		// Only a real hostname change may re-derive GivenName: it is peer
-		// visible, so the whole node is resent and peers learn the name.
-		if hasReportedHostnameChange(currentNode.Hostname, newHostinfo) {
-			setHostname(currentNode, newHostinfo.Hostname)
 		}
 
 		// Approval follows the announced set, only when it changes: any
