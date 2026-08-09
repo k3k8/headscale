@@ -75,7 +75,7 @@ func TestReadConfig(t *testing.T) {
 					return nil, err
 				}
 
-				return dnsToTailcfgDNS(dns), nil
+				return BuildTailcfgDNSConfig(dns)
 			},
 			want: &tailcfg.DNSConfig{
 				Proxied: true,
@@ -142,7 +142,7 @@ func TestReadConfig(t *testing.T) {
 					return nil, err
 				}
 
-				return dnsToTailcfgDNS(dns), nil
+				return BuildTailcfgDNSConfig(dns)
 			},
 			want: &tailcfg.DNSConfig{
 				Proxied: false,
@@ -215,7 +215,7 @@ func TestReadConfig(t *testing.T) {
 					return nil, err
 				}
 
-				return dnsToTailcfgDNS(dns), nil
+				return BuildTailcfgDNSConfig(dns)
 			},
 			want: &tailcfg.DNSConfig{
 				Proxied: true,
@@ -1027,13 +1027,15 @@ func TestExtraRecordsAreLowercased(t *testing.T) {
 		{Name: "nas.fritz.box", Type: "A", Value: "192.168.1.3"},
 	}
 
-	tcfg := dnsToTailcfgDNS(DNSConfig{
+	tcfg, err := BuildTailcfgDNSConfig(DNSConfig{
 		MagicDNS:     true,
 		BaseDomain:   "example.com",
 		ExtraRecords: mixed,
 	})
+	require.NoError(t, err)
+
 	if diff := cmp.Diff(want, tcfg.ExtraRecords); diff != "" {
-		t.Errorf("dnsToTailcfgDNS extra records mismatch (-want +got):\n%s", diff)
+		t.Errorf("BuildTailcfgDNSConfig extra records mismatch (-want +got):\n%s", diff)
 	}
 
 	cfg := &Config{TailcfgDNSConfig: &tailcfg.DNSConfig{}}
