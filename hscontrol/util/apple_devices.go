@@ -84,6 +84,11 @@ var appleModelNames = map[string]string{
 	"iPhone18,2": "iphone-17-pro-max",
 	"iPhone18,3": "iphone-17",
 	"iPhone18,4": "iphone-air",
+	"iPhone18,5": "iphone-17e",
+	"iPhone19,2": "iphone-18-pro",
+	"iPhone19,3": "iphone-18-pro-max",
+	"iPhone19,7": "iphone-18-pro-max",
+	"iPhone19,4": "iphone-duo",
 
 	// iPad
 	"iPad1,1":   "ipad",
@@ -126,10 +131,14 @@ var appleModelNames = map[string]string{
 	"iPad14,9":  "ipad-air-11-inch-m2",
 	"iPad15,3":  "ipad-air-11-inch-m3",
 	"iPad15,4":  "ipad-air-11-inch-m3",
+	"iPad16,8":  "ipad-air-11-inch-m4",
+	"iPad16,9":  "ipad-air-11-inch-m4",
 	"iPad14,10": "ipad-air-13-inch-m2",
 	"iPad14,11": "ipad-air-13-inch-m2",
 	"iPad15,5":  "ipad-air-13-inch-m3",
 	"iPad15,6":  "ipad-air-13-inch-m3",
+	"iPad16,10": "ipad-air-13-inch-m4",
+	"iPad16,11": "ipad-air-13-inch-m4",
 	"iPad2,5":   "ipad-mini",
 	"iPad2,6":   "ipad-mini",
 	"iPad2,7":   "ipad-mini",
@@ -265,6 +274,11 @@ var appleModelNames = map[string]string{
 	"Watch7,14": "apple-watch-se-3",
 	"Watch7,15": "apple-watch-se-3",
 	"Watch7,16": "apple-watch-se-3",
+	"Watch8,1":  "apple-watch-ultra-4",
+	"Watch8,2":  "apple-watch-series-12",
+	"Watch8,3":  "apple-watch-series-12",
+	"Watch8,4":  "apple-watch-series-12",
+	"Watch8,5":  "apple-watch-series-12",
 
 	// HomePod
 	"AudioAccessory1,1": "homepod",
