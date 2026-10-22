@@ -104,6 +104,11 @@ type Headscale struct {
 	authProvider   AuthProvider
 	mapBatcher     *mapper.Batcher
 
+	// reloadMu serialises [Headscale.reloadConfigSections]. SIGHUP and the
+	// config file watcher both call it, and a management UI that writes the
+	// file and then sends SIGHUP fires both at once.
+	reloadMu sync.Mutex
+
 	clientStreamsOpen sync.WaitGroup
 }
 
@@ -517,6 +522,9 @@ func (h *Headscale) createRouter(apiV1Mux, apiV2Mux http.Handler) *chi.Mux {
 // Both SIGHUP and the configuration file watcher come through here. Every
 // failure is logged and swallowed: a bad edit must never take the daemon down.
 func (h *Headscale) reloadConfigSections() {
+	h.reloadMu.Lock()
+	defer h.reloadMu.Unlock()
+
 	err := types.ReloadConfigFile()
 	if err != nil {
 		log.Error().Err(err).Msg("reloading configuration file")
