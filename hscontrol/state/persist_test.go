@@ -793,6 +793,9 @@ func TestReloginChanged(t *testing.T) {
 	withService.Services = []tailcfg.Service{{Proto: tailcfg.PeerAPI4, Port: 4242}}
 
 	same := node(future, hi)
+	renamedNode := same.AsStruct()
+	renamedNode.GivenName = "iphone-15-pro"
+	renamed := renamedNode.View()
 	renewedNode := same.AsStruct()
 	renewedNode.Expiry = new(future.Add(time.Hour))
 	renewed := renewedNode.View()
@@ -824,6 +827,12 @@ func TestReloginChanged(t *testing.T) {
 			name:   "hostinfo peers read",
 			before: node(future, hi),
 			after:  node(future, withService),
+			want:   reloginWhole,
+		},
+		{
+			name:   "name from the device model",
+			before: same,
+			after:  renamed,
 			want:   reloginWhole,
 		},
 		{

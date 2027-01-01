@@ -5925,7 +5925,8 @@ func reauthChange(node types.NodeView, r relogin, policyChanged bool) change.Cha
 }
 
 // reloginChanged compares what peers read before and after a relogin.
-// [tailcfg.PeerChange] carries neither [tailcfg.Node.Expired] nor Hostinfo:
+// [tailcfg.PeerChange] carries no name, which can follow a new device model
+// while the hostname stays, and neither [tailcfg.Node.Expired] nor Hostinfo:
 // peers left holding an expired node drop its WireGuard handshakes, and the
 // relogin stored the Hostinfo, so no later MapRequest shows the change. It
 // cannot remove a key expiry either, as it omits a zero one, and peers would
@@ -5940,6 +5941,7 @@ func reloginChanged(before, after types.NodeView, now time.Time) relogin {
 	// What a peer patch cannot carry.
 	expiredChanged := before.IsExpiredAt(now) != after.IsExpiredAt(now)
 	hostinfoChanged := !peerHostinfoEqual(before.Hostinfo(), after.Hostinfo())
+	renamed := before.GivenName() != after.GivenName()
 	_, hadExpiry := before.KeyExpiry()
 	_, hasExpiry := after.KeyExpiry()
 	expiryRemoved := hadExpiry && !hasExpiry
@@ -5951,7 +5953,7 @@ func reloginChanged(before, after types.NodeView, now time.Time) relogin {
 	endpointsSame := views.SliceEqual(before.Endpoints(), after.Endpoints())
 
 	switch {
-	case expiredChanged || hostinfoChanged || expiryRemoved:
+	case expiredChanged || hostinfoChanged || renamed || expiryRemoved:
 		return reloginWhole
 	case keysSame && expirySame && endpointsSame:
 		return reloginNone
