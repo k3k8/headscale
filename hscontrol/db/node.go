@@ -17,7 +17,6 @@ import (
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 	"tailscale.com/types/key"
-	"tailscale.com/util/dnsname"
 )
 
 const (
@@ -303,7 +302,7 @@ func RegisterNodeForTest(
 	node.IPv6 = ipv6
 
 	if node.GivenName == "" {
-		node.GivenName = dnsname.SanitizeHostname(node.Hostname)
+		node.GivenName = util.GivenNameFromHostinfo(node.Hostname, node.Hostinfo)
 		if node.GivenName == "" {
 			node.GivenName = "node"
 		}
