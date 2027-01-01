@@ -33,11 +33,11 @@ reload work and the docs sit directly on `main`, after the merges.
 Deliberately small. Everything else was upstreamed or fixed independently
 by upstream — see "History" below before adding anything here.
 
-| Area          | Files                                                    | Why                                                                                                                                                                                                    |
-| ------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| iOS naming    | `util/apple_devices.go`, `state/state.go`, `db/node.go`  | iOS reports `localhost` for every device, so several iPhones become localhost, localhost-1, localhost-2. `Hostinfo.DeviceModel` carries the real identity and upstream only uses it for log redaction. |
-| Config reload | `config_reload.go`, `types/config_reload.go`, `serve.go` | Upstream reloads the ACL policy and the TLS certificate, so `dns` and `oidc.allowed_*` edits silently did nothing until a restart. See below.                                                          |
-| CI            | `.github/workflows/`                                     | Upstream-only workflows removed; `k3k8-build.yml` added.                                                                                                                                               |
+| Area          | Files                                                               | Why                                                                                                                                                                                                    |
+| ------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| iOS naming    | `util/apple_devices.go`, `state/state.go`, `db/node.go`             | iOS reports `localhost` for every device, so several iPhones become localhost, localhost-1, localhost-2. `Hostinfo.DeviceModel` carries the real identity and upstream only uses it for log redaction. |
+| Config reload | `config_reload.go`, `types/config_reload.go`, `serve.go`, `oidc.go` | Upstream reloads the ACL policy and the TLS certificate, so `dns` and `oidc.allowed_*` edits silently did nothing until a restart. See below.                                                          |
+| CI            | `.github/workflows/`                                                | Upstream-only workflows removed; `k3k8-build.yml` added.                                                                                                                                               |
 
 ### The iOS patch in one paragraph
 
@@ -50,7 +50,8 @@ brings no device model, because upstream keeps only the hostname, the OS and
 the requested tags of a pending registration, so a new iOS node is
 `localhost` until its first map request. `setHostname` therefore follows the
 model as well as the hostname, and `UpdateNodeFromMapRequest` then sends the
-node to its peers. `isAutoDerivedGivenName` takes the Hostinfo too and is
+node to its peers; `reloginChanged` does for a relogin whose auth key request
+brings a new model. `isAutoDerivedGivenName` takes the Hostinfo too and is
 evaluated _before_ Hostinfo is overwritten — an iOS node legitimately has
 GivenName `iphone-15-pro` while its Hostname stays `localhost`, and
 comparing against `SanitizeHostname` alone misreads that as an admin
@@ -78,6 +79,16 @@ with the provider of startup too, so while the file has another `oidc.issuer`
 or `oidc.client_id`, or none, the running `oidc.allowed_*` lists stay:
 otherwise removing the `oidc` section would let in everybody that provider
 knows until the restart. Everything else in the file still requires a restart.
+
+Upstream's lists only change with a restart, which also forgets the logins
+waiting on their confirmation page. Here they outlive a reload, so the page and
+its button check the login's claims against the lists in force again
+(`confirmingUser` in `oidc.go`).
+
+Replace the file whole, by renaming a new one over it, as a ConfigMap does.
+Written in place it can be read half done, and a YAML file cut short is often
+still valid: without its last lines, an `oidc.allowed_*` list may be empty and
+admit everybody until the rest is read.
 
 The watch is upstream's `util.WatchFile`, which follows the `..data` symlink
 swap of a Kubernetes ConfigMap. It watches directories, not the file, so a
