@@ -266,7 +266,7 @@ Replaces `disable_check_updates` ([removed](#disable_check_updates)).
 - **Default:** `true`
 - **Env:** `HEADSCALE_CONFIG_WATCH`
 
-Applies an edit of the configuration file when it is saved, without a restart: the [`dns`](#dns) section and the `oidc.allowed_*` lists. [`dns.base_domain`](#dns.base_domain), [`dns.extra_records_path`](#dns.extra_records_path), [`dns.certificates`](#dns.certificates), [`dns.challenge`](#dns.challenge) and every other key still need a restart. A file headscale would not start with is logged and changes nothing. `SIGHUP` does the same when this is false, and for a file mounted into a container by itself, whose edits go unseen: mount its directory instead.
+Applies an edit of the configuration file when it is saved, without a restart: the [`dns`](#dns) section and the `oidc.allowed_*` lists. [`dns.base_domain`](#dns.base_domain), [`dns.extra_records_path`](#dns.extra_records_path), [`dns.certificates`](#dns.certificates), [`dns.challenge`](#dns.challenge) and every other key still need a restart. With another [`oidc.issuer`](#oidc.issuer) or [`oidc.client_id`](#oidc.client_id), or none, the lists wait for that restart too. A file headscale would not start with is logged and changes nothing. `SIGHUP` does the same when this is false, and for a file mounted into a container by itself, whose edits go unseen: mount its directory instead.
 
 === "YAML"
 

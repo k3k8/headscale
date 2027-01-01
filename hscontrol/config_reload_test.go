@@ -140,6 +140,79 @@ oidc:
 	assert.Equal(t, []string{"staff"}, oidc.AllowedGroups)
 }
 
+// TestReloadConfigKeepsListsOfTheRunningProvider: logins go to the issuer and
+// client of startup until a restart, so a file without them, or with others,
+// must not let in everybody they know.
+func TestReloadConfigKeepsListsOfTheRunningProvider(t *testing.T) {
+	const (
+		issuer = "https://idp.example.com"
+		lists  = "  allowed_domains: [example.com]\n" +
+			"  allowed_emails: [alice@example.com]\n  allowed_groups: [staff]\n"
+	)
+
+	oidc := func(issuer, client, lists string) string {
+		return reloadTestDNS + "oidc:\n  issuer: " + issuer + "\n  client_id: " +
+			client + "\n  client_secret: secret\n" + lists
+	}
+
+	// Set after startup, which would contact the provider.
+	app, save := reloadTestApp(t, reloadTestDNS)
+	app.cfg.OIDC.Issuer = issuer
+	app.cfg.OIDC.ClientID = "headscale"
+	app.cfg.OIDC.ClientSecret = "secret"
+	app.cfg.OIDC.AllowedDomains = []string{"example.com"}
+	app.cfg.OIDC.AllowedEmails = []string{"alice@example.com"}
+	app.cfg.OIDC.AllowedGroups = []string{"staff"}
+	before := app.cfg.OIDC
+
+	both := []string{"oidc.issuer", "oidc.client_id"}
+
+	for name, tt := range map[string]struct {
+		sections string
+		kept     []string
+	}{
+		"no oidc section": {
+			sections: reloadTestDNS,
+			kept:     both,
+		},
+		"no issuer": {
+			sections: reloadTestDNS + "oidc:\n" + lists,
+			kept:     both,
+		},
+		"another issuer": {
+			sections: oidc("https://other.example.com", "headscale", "  allowed_groups: [all]\n"),
+			kept:     both[:1],
+		},
+		"another client": {
+			sections: oidc(issuer, "other", ""),
+			kept:     both[1:],
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			save(tt.sections)
+
+			l, err := config.LoadFile(app.configFile, nil)
+			require.NoError(t, err)
+
+			_, kept := app.cfg.Reloaded(l.Config)
+			assert.Equal(t, tt.kept, kept)
+
+			app.reloadConfig()
+			assert.Equal(t, before, app.cfg.Running().OIDC)
+		})
+	}
+
+	// With those of startup back, the lists follow the file again, to none as
+	// well.
+	save(oidc(issuer, "headscale", ""))
+	app.reloadConfig()
+
+	running := app.cfg.Running().OIDC
+	assert.Empty(t, running.AllowedDomains)
+	assert.Empty(t, running.AllowedEmails)
+	assert.Empty(t, running.AllowedGroups)
+}
+
 // TestReloadConfigKeepsStartupKeys: what startup built on stays, the rest of
 // the same save applies.
 func TestReloadConfigKeepsStartupKeys(t *testing.T) {

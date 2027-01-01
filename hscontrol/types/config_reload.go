@@ -32,14 +32,15 @@ func (c *Config) Running() *Config {
 //   - dns.extra_records_path is watched from startup on.
 //   - dns.certificates and dns.challenge built the provider that answers ACME
 //     challenges.
+//
+// Logins go to the oidc.issuer and oidc.client_id of startup, and the lists
+// limit who of theirs gets in. A file with others, or without, has no lists for
+// them: the running ones stay, and those two keys are named as well.
 func (c *Config) Reloaded(file *Config) (*Config, []string) {
 	running := c.Running()
 
 	next := *running
 	next.DNSConfig = file.DNSConfig
-	next.OIDC.AllowedDomains = file.OIDC.AllowedDomains
-	next.OIDC.AllowedEmails = file.OIDC.AllowedEmails
-	next.OIDC.AllowedGroups = file.OIDC.AllowedGroups
 
 	var kept []string
 
@@ -62,6 +63,18 @@ func (c *Config) Reloaded(file *Config) (*Config, []string) {
 
 	keep("dns.challenge", reflect.DeepEqual(was.Challenge, now.Challenge))
 	now.Challenge = was.Challenge
+
+	sameIssuer := running.OIDC.Issuer == file.OIDC.Issuer
+	keep("oidc.issuer", sameIssuer)
+
+	sameClient := running.OIDC.ClientID == file.OIDC.ClientID
+	keep("oidc.client_id", sameClient)
+
+	if sameIssuer && sameClient {
+		next.OIDC.AllowedDomains = file.OIDC.AllowedDomains
+		next.OIDC.AllowedEmails = file.OIDC.AllowedEmails
+		next.OIDC.AllowedGroups = file.OIDC.AllowedGroups
+	}
 
 	return &next, kept
 }

@@ -73,8 +73,11 @@ startup does, so a file headscale would not start with changes nothing.
 it, not `h.cfg`, for anything in those two sections. `dns.base_domain`,
 `dns.extra_records_path`, `dns.certificates` and `dns.challenge` keep their
 startup values, because node FQDNs, a file watcher and the ACME challenge
-provider are built on them; the log names each one that changed. Everything
-else in the file still requires a restart.
+provider are built on them; the log names each one that changed. Logins stay
+with the provider of startup too, so while the file has another `oidc.issuer`
+or `oidc.client_id`, or none, the running `oidc.allowed_*` lists stay:
+otherwise removing the `oidc` section would let in everybody that provider
+knows until the restart. Everything else in the file still requires a restart.
 
 The watch is upstream's `util.WatchFile`, which follows the `..data` symlink
 swap of a Kubernetes ConfigMap. It watches directories, not the file, so a
