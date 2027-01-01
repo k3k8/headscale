@@ -132,8 +132,12 @@ type SSHCheckBinding struct {
 // CSRF is a one-shot per-session token that the OIDC callback set
 // both as a cookie and as a hidden form field. The confirm POST
 // handler refuses to proceed unless the cookie and form values match.
+//
+// Claims are what the login was authorized on. The `oidc.allowed_*` lists can
+// change before the user confirms, so the confirmation checks them again.
 type PendingRegistrationConfirmation struct {
 	UserID     uint
+	Claims     OIDCClaims
 	NodeExpiry *time.Time
 	CSRF       string
 }

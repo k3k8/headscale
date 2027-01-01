@@ -479,6 +479,7 @@ func (a *AuthProviderOIDC) OIDCCallbackHandler(
 		authInfo.AuthID,
 		authInfo.Registration,
 		user,
+		claims,
 		nodeExpiry,
 	)
 }
@@ -967,6 +968,7 @@ func (a *AuthProviderOIDC) beginConfirmation(
 	authID types.AuthID,
 	registration bool,
 	user *types.User,
+	claims types.OIDCClaims,
 	nodeExpiry *time.Time,
 ) {
 	authReq, ok := a.h.state.GetAuthCacheEntry(authID)
@@ -1012,6 +1014,7 @@ func (a *AuthProviderOIDC) beginConfirmation(
 
 	authReq.SetPendingConfirmation(&types.PendingRegistrationConfirmation{
 		UserID:     user.ID,
+		Claims:     claims,
 		NodeExpiry: nodeExpiry,
 		CSRF:       csrf,
 	})
@@ -1028,6 +1031,24 @@ func (a *AuthProviderOIDC) beginConfirmation(
 	// confirmation page and leaves the code-bearing URL behind as a
 	// transient hop rather than a history entry it can return to.
 	http.Redirect(writer, req, a.registerConfirmURL(authID), http.StatusSeeOther)
+}
+
+// confirmingUser is the user of pending, if the lists in force now still admit
+// them: a reload may have taken them off since they logged in.
+func (a *AuthProviderOIDC) confirmingUser(
+	pending *types.PendingRegistrationConfirmation,
+) (*types.User, error) {
+	err := doOIDCAuthorization(&a.h.cfg.Running().OIDC, &pending.Claims)
+	if err != nil {
+		return nil, err
+	}
+
+	user, err := a.h.state.GetUserByID(types.UserID(pending.UserID))
+	if err != nil {
+		return nil, fmt.Errorf("looking up user: %w", err)
+	}
+
+	return user, nil
 }
 
 // RegisterConfirmGetHandler renders the OIDC registration or SSH confirmation
@@ -1091,9 +1112,9 @@ func (a *AuthProviderOIDC) RegisterConfirmGetHandler(
 		return
 	}
 
-	user, err := a.h.state.GetUserByID(types.UserID(pending.UserID))
+	user, err := a.confirmingUser(pending)
 	if err != nil {
-		httpUserError(writer, fmt.Errorf("looking up user: %w", err))
+		httpUserError(writer, err)
 
 		return
 	}
@@ -1241,9 +1262,9 @@ func (a *AuthProviderOIDC) RegisterConfirmHandler(
 		return
 	}
 
-	user, err := a.h.state.GetUserByID(types.UserID(pending.UserID))
+	user, err := a.confirmingUser(pending)
 	if err != nil {
-		httpUserError(writer, fmt.Errorf("looking up user: %w", err))
+		httpUserError(writer, err)
 
 		return
 	}

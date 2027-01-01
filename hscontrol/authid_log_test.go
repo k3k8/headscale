@@ -140,6 +140,7 @@ func TestAuthIDNotLogged(t *testing.T) {
 			sshID,
 			true,
 			owner,
+			types.OIDCClaims{},
 			nil,
 		)
 		provider.beginConfirmation(
@@ -148,6 +149,7 @@ func TestAuthIDNotLogged(t *testing.T) {
 			types.MustAuthID(),
 			true,
 			owner,
+			types.OIDCClaims{},
 			nil,
 		)
 

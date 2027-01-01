@@ -4,12 +4,14 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/oauth2-proxy/mockoidc"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -179,6 +181,97 @@ func TestRegisterConfirmHandler_RejectsWithoutPending(t *testing.T) {
 		rec.Code,
 		"confirm without prior OIDC pending state must be rejected with 403",
 	)
+}
+
+// TestConfirmFollowsReloadedAllowLists: a user taken off the list while the
+// confirmation page is open must not get in with it; one still on it need not
+// log in again.
+func TestConfirmFollowsReloadedAllowLists(t *testing.T) {
+	// The owner pendingSSHCheck makes.
+	const login = "ssh-owner"
+
+	for name, pending := range map[string]func(*testing.T, *oidcBrowser) (types.AuthID, string){
+		"registration": func(t *testing.T, b *oidcBrowser) (types.AuthID, string) {
+			t.Helper()
+
+			return b.pendingNode(t)
+		},
+		"SSH check": func(t *testing.T, b *oidcBrowser) (types.AuthID, string) {
+			t.Helper()
+
+			id, _ := b.pendingSSHCheck(t)
+
+			return id, b.publicURL + "/auth/" + id.Raw()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			b := newOIDCBrowser(t)
+			allow := func(emails ...string) {
+				t.Helper()
+
+				next := *b.app.cfg.Running()
+				next.OIDC.AllowedEmails = emails
+				_, changed := b.app.cfg.Reload(&next)
+				require.True(t, changed)
+			}
+
+			allow("owner@example.com")
+
+			id, link := pending(t, b)
+			auth, ok := b.app.state.GetAuthCacheEntry(id)
+			require.True(t, ok)
+
+			b.idp.QueueUser(&mockoidc.MockUser{
+				Subject:           login,
+				PreferredUsername: login,
+				Email:             "owner@example.com",
+				EmailVerified:     true,
+			})
+
+			status, landed, body := b.get(t, link)
+			require.Equal(t, http.StatusOK, status, body)
+
+			csrf := csrfInputRe.FindStringSubmatch(body)
+			require.Len(t, csrf, 2)
+
+			confirm := func() int {
+				//nolint:noctx // test client
+				resp, err := b.client.PostForm(
+					landed.String(),
+					url.Values{registerConfirmCSRFCookie: {csrf[1]}},
+				)
+				require.NoError(t, err)
+				resp.Body.Close()
+
+				return resp.StatusCode
+			}
+
+			nodes := b.app.state.ListNodes().Len()
+
+			allow("other@example.com")
+			require.Equal(t, http.StatusUnauthorized, confirm())
+
+			status, _, _ = b.get(t, landed.String())
+			require.Equal(t, http.StatusUnauthorized, status)
+			require.Equal(t, nodes, b.app.state.ListNodes().Len())
+
+			select {
+			case <-auth.WaitForAuth():
+				t.Fatal("a refused confirmation must decide nothing")
+			default:
+			}
+
+			allow("other@example.com", "owner@example.com")
+			require.Equal(t, http.StatusOK, confirm())
+
+			select {
+			case <-auth.WaitForAuth():
+				require.True(t, auth.Verdict().Accept())
+			default:
+				t.Fatal("the confirmation must decide the request")
+			}
+		})
+	}
 }
 
 // TestRegisterConfirmReloadOfASpentLink: the browser reloads the confirmation
