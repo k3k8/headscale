@@ -22,9 +22,9 @@ func scopeGen() *rapid.Generator[Scope] {
 	})
 }
 
-// TestGrantsMatchesOracle fuzzes Grants against the independent oracle over random
+// TestRapidGrantsMatchesOracle fuzzes Grants against the independent oracle over random
 // granted-sets and want-scopes (vocabulary + junk).
-func TestGrantsMatchesOracle(t *testing.T) {
+func TestRapidGrantsMatchesOracle(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		granted := rapid.SliceOfN(scopeGen(), 0, 6).Draw(rt, "granted")
 		want := scopeGen().Draw(rt, "want")
@@ -35,9 +35,9 @@ func TestGrantsMatchesOracle(t *testing.T) {
 	})
 }
 
-// TestGrantsInvariants asserts the algebraic properties of the grant relation hold
+// TestRapidGrantsInvariants asserts the algebraic properties of the grant relation hold
 // for arbitrary inputs.
-func TestGrantsInvariants(t *testing.T) {
+func TestRapidGrantsInvariants(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		granted := rapid.SliceOfN(scopeGen(), 0, 6).Draw(rt, "granted")
 		want := scopeGen().Draw(rt, "want")
@@ -66,13 +66,17 @@ func TestGrantsInvariants(t *testing.T) {
 		after := Grants(append(slices.Clone(granted), extra), want)
 
 		if before && !after {
-			rt.Fatalf("monotonicity broken: adding %q withdrew the grant of %q", extra, want)
+			rt.Fatalf(
+				"monotonicity broken: adding %q withdrew the grant of %q",
+				extra,
+				want,
+			)
 		}
 	})
 }
 
-// TestSuperScopeProperties fuzzes the super-scope rules.
-func TestSuperScopeProperties(t *testing.T) {
+// TestRapidSuperScope fuzzes the super-scope rules.
+func TestRapidSuperScope(t *testing.T) {
 	rapid.Check(t, func(rt *rapid.T) {
 		want := scopeGen().Draw(rt, "want")
 
@@ -83,8 +87,12 @@ func TestSuperScopeProperties(t *testing.T) {
 
 		// all:read grants exactly the read scopes.
 		if Grants([]Scope{AllRead}, want) != want.IsRead() {
-			rt.Fatalf("all:read grant of %q = %v, want IsRead = %v",
-				want, Grants([]Scope{AllRead}, want), want.IsRead())
+			rt.Fatalf(
+				"all:read grant of %q = %v, want IsRead = %v",
+				want,
+				Grants([]Scope{AllRead}, want),
+				want.IsRead(),
+			)
 		}
 	})
 }

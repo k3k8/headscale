@@ -3,17 +3,23 @@ package servertest_test
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/juanfont/headscale/hscontrol/servertest"
+	"github.com/juanfont/headscale/hscontrol/state"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/mod/semver"
 	tsclient "tailscale.com/client/tailscale/v2"
 )
 
@@ -35,8 +41,7 @@ func TestAPIv2(t *testing.T) {
 	apiKey := srv.CreateAPIKey(t, owner)
 
 	// tag:ci must exist in policy for device SetTags; every policy the tests
-	// write keeps it, so subtest order is irrelevant. Terraform runs last so its
-	// ACL teardown does not strand the others.
+	// write keeps it, so subtest order is irrelevant.
 	setBaselinePolicy(t, srv)
 
 	t.Run("GoClient", func(t *testing.T) {
@@ -59,19 +64,48 @@ func TestAPIv2(t *testing.T) {
 		apiv2SettingsTSCLI(t, srv.URL, apiKey)
 	})
 
+	// Each provider release gets its own server: the configs rewrite the
+	// policy and retag a node, which parallel runs would race on one server.
 	t.Run("Terraform", func(t *testing.T) {
-		apiv2Terraform(t, srv, srv.URL, apiKey, owner)
-		apiv2UsersTerraform(t, srv, srv.URL, apiKey, owner)
+		forEachProvider(t, func(t *testing.T, version string) {
+			t.Helper()
 
-		node := srv.CreateRegisteredNode(t, owner, "dut-tf")
-		apiv2DevicesACLTerraform(t, srv, srv.URL, apiKey, node.Hostname(), node.ID())
+			srv := servertest.NewServer(t, servertest.WithRealListener())
+			owner := srv.CreateUser(t, "apiv2")
+			apiKey := srv.CreateAPIKey(t, owner)
+			setBaselinePolicy(t, srv)
+
+			apiv2Terraform(t, version, srv, srv.URL, apiKey, owner)
+			apiv2UsersTerraform(t, version, srv, srv.URL, apiKey, owner)
+
+			t.Run("ACLValidate", func(t *testing.T) {
+				requireProvider(t, version, providerACLValidate)
+				apiv2ACLValidateTerraform(t, version, srv, srv.URL, apiKey)
+			})
+
+			node := srv.CreateRegisteredNode(t, owner, "dut-tf")
+			apiv2DevicesACLTerraform(
+				t,
+				version,
+				srv,
+				srv.URL,
+				apiKey,
+				node.Hostname(),
+				node.ID(),
+			)
+		})
 	})
 }
 
 // apiv2GoClient exercises the official SDK with untagged (user-owned) keys — the
 // default Terraform/tscli path — validating each operation against the server's
 // stored PreAuthKey, plus ephemeral and default-expiry permutations.
-func apiv2GoClient(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string, owner *types.User) {
+func apiv2GoClient(
+	t *testing.T,
+	srv *servertest.TestServer,
+	baseURL, apiKey string,
+	owner *types.User,
+) {
 	t.Helper()
 
 	ctx := t.Context()
@@ -123,7 +157,11 @@ func apiv2GoClient(t *testing.T, srv *servertest.TestServer, baseURL, apiKey str
 	revoked, err := keys.Get(ctx, created.ID)
 	require.NoError(t, err, "revoked key stays retrievable")
 	assert.True(t, revoked.Invalid, "revoked key reports invalid")
-	require.NotNil(t, srvPreAuthKey(t, srv, created.ID).Revoked, "key soft-revoked server-side")
+	require.NotNil(
+		t,
+		srvPreAuthKey(t, srv, created.ID).Revoked,
+		"key soft-revoked server-side",
+	)
 
 	// Permutation — ephemeral key.
 	var ephReq tsclient.CreateKeyRequest
@@ -177,7 +215,12 @@ func srvUserCount(t *testing.T, srv *servertest.TestServer) int {
 // apiv2UsersGoClient exercises the Users data sources through the official SDK:
 // get-by-id, list, the type/role filters (member matches all, anything else
 // matches nothing), and a typed 404 — each cross-checked against server truth.
-func apiv2UsersGoClient(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string, owner *types.User) {
+func apiv2UsersGoClient(
+	t *testing.T,
+	srv *servertest.TestServer,
+	baseURL, apiKey string,
+	owner *types.User,
+) {
 	t.Helper()
 
 	ctx := t.Context()
@@ -186,12 +229,32 @@ func apiv2UsersGoClient(t *testing.T, srv *servertest.TestServer, baseURL, apiKe
 
 	got, err := ur.Get(ctx, ownerID)
 	require.NoError(t, err)
-	assert.Equal(t, ownerID, got.ID)
-	assert.Equal(t, owner.Username(), got.LoginName)
-	assert.Equal(t, tsclient.UserTypeMember, got.Type)
-	assert.Equal(t, tsclient.UserStatusActive, got.Status)
-	assert.Equal(t, srv.State().ListNodesByUser(types.UserID(owner.ID)).Len(), got.DeviceCount,
-		"deviceCount matches the server's node count for the user")
+	assert.Equal(
+		t,
+		ownerID,
+		got.ID,
+	)
+	assert.Equal(
+		t,
+		owner.Username(),
+		got.LoginName,
+	)
+	assert.Equal(
+		t,
+		tsclient.UserTypeMember,
+		got.Type,
+	)
+	assert.Equal(
+		t,
+		tsclient.UserStatusActive,
+		got.Status,
+	)
+	assert.Equal(
+		t,
+		srv.State().ListNodesByUser(types.UserID(owner.ID)).Len(),
+		got.DeviceCount,
+		"deviceCount matches the server's node count for the user",
+	)
 
 	all, err := ur.List(ctx, nil, nil)
 	require.NoError(t, err)
@@ -271,29 +334,41 @@ func apiv2TSCLI(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string
 	run, _ := tscliRunner(t, baseURL, apiKey)
 
 	out := run(
-		"create", "key",
-		"--type", "authkey",
-		"--description", "tscli",
-		"--expiry", "1h",
+		"create",
+		"key",
+		"--type",
+		"authkey",
+		"--description",
+		"tscli",
+		"--expiry",
+		"1h",
 		"--reusable",
-		"--tags", "tag:ci",
-		"-o", "json",
+		"--tags",
+		"tag:ci",
+		"-o",
+		"json",
 	)
 
 	var created struct {
 		ID  string `json:"id"`
 		Key string `json:"key"`
 	}
-	require.NoErrorf(t, json.Unmarshal([]byte(out), &created), "tscli create output: %s", out)
+	require.NoErrorf(
+		t,
+		json.Unmarshal([]byte(out), &created),
+		"tscli create output: %s",
+		out,
+	)
 	assert.NotEmpty(t, created.ID)
 	assert.NotEmpty(t, created.Key, "secret returned on create")
 
-	// Server-side: tagged, reusable, described, no owner.
+	// Server-side: tagged, reusable, described, and the API key's user
+	// recorded as its creator.
 	pak := srvPreAuthKey(t, srv, created.ID)
 	assert.Equal(t, []string{"tag:ci"}, pak.Tags)
 	assert.True(t, pak.Reusable)
 	assert.Equal(t, "tscli", pak.Description)
-	assert.Nil(t, pak.User, "tagged key has no owning user")
+	assert.NotNil(t, pak.User, "the API key's user made the tagged key")
 
 	getOut := run("get", "key", "--key", created.ID, "-o", "json")
 
@@ -308,8 +383,16 @@ func apiv2TSCLI(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string
 	// DELETE soft-revokes: the key stays retrievable (invalid) server-side until
 	// the collector reaps it.
 	run("delete", "key", "--key", created.ID)
-	assert.Contains(t, run("get", "key", "--key", created.ID, "-o", "json"), `"invalid": true`)
-	require.NotNil(t, srvPreAuthKey(t, srv, created.ID).Revoked, "key soft-revoked server-side")
+	assert.Contains(
+		t,
+		run("get", "key", "--key", created.ID, "-o", "json"),
+		`"invalid": true`,
+	)
+	require.NotNil(
+		t,
+		srvPreAuthKey(t, srv, created.ID).Revoked,
+		"key soft-revoked server-side",
+	)
 }
 
 // terraformConfig drives the tailscale_tailnet_key resource against the local
@@ -317,17 +400,6 @@ func apiv2TSCLI(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string
 // Terraform path. Outputs expose the provider's read-back for value + drift
 // checks.
 const terraformConfig = `
-terraform {
-  required_providers {
-    tailscale = {
-      source  = "tailscale/tailscale"
-      version = "~> 0.21"
-    }
-  }
-}
-
-provider "tailscale" {}
-
 resource "tailscale_tailnet_key" "test" {
   reusable      = true
   ephemeral     = false
@@ -344,10 +416,16 @@ output "key_description" { value = tailscale_tailnet_key.test.description }
 
 // apiv2Terraform runs a tofu init→apply→(no-drift)→destroy roundtrip on a
 // tailnet key, cross-checking the provider outputs and the server's stored key.
-func apiv2Terraform(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string, owner *types.User) {
+func apiv2Terraform(
+	t *testing.T,
+	version string,
+	srv *servertest.TestServer,
+	baseURL, apiKey string,
+	owner *types.User,
+) {
 	t.Helper()
 
-	tf := newTofu(t, baseURL, apiKey, terraformConfig)
+	tf := newTofu(t, version, baseURL, apiKey, terraformConfig)
 
 	tf.run("init", "-no-color", "-input=false")
 	tf.run("apply", "-auto-approve", "-no-color", "-input=false", "-parallelism=1")
@@ -386,17 +464,6 @@ func apiv2Terraform(t *testing.T, srv *servertest.TestServer, baseURL, apiKey st
 // login name. Data sources create nothing, so the assertions are value
 // correctness plus no drift on re-read.
 const usersTFConfig = `
-terraform {
-  required_providers {
-    tailscale = {
-      source  = "tailscale/tailscale"
-      version = "~> 0.21"
-    }
-  }
-}
-
-provider "tailscale" {}
-
 data "tailscale_user" "owner" {
   login_name = "%s"
 }
@@ -420,21 +487,52 @@ output "via6"              { value = data.tailscale_4via6.site.ipv6 }
 // tailscale_user + tailscale_users data sources (and the provider-local
 // tailscale_4via6), cross-checking the data-source outputs against the server's
 // stored users.
-func apiv2UsersTerraform(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string, owner *types.User) {
+func apiv2UsersTerraform(
+	t *testing.T,
+	version string,
+	srv *servertest.TestServer,
+	baseURL, apiKey string,
+	owner *types.User,
+) {
 	t.Helper()
 
-	tf := newTofu(t, baseURL, apiKey, fmt.Sprintf(usersTFConfig, owner.Username()))
+	tf := newTofu(
+		t,
+		version,
+		baseURL,
+		apiKey,
+		fmt.Sprintf(usersTFConfig, owner.Username()),
+	)
 
 	tf.run("init", "-no-color", "-input=false")
 	tf.run("apply", "-auto-approve", "-no-color", "-input=false", "-parallelism=1")
 
 	outputs := tf.outputs()
-	assert.Equal(t, strconv.FormatUint(uint64(owner.ID), 10), outputs.str(t, "user_id"))
-	assert.Equal(t, owner.Username(), outputs.str(t, "user_login_name"))
-	assert.Equal(t, "member", outputs.str(t, "user_type"))
-	assert.Equal(t, srv.State().ListNodesByUser(types.UserID(owner.ID)).Len(),
-		int(outputs.num(t, "user_device_count")))
-	assert.Equal(t, srvUserCount(t, srv), int(outputs.num(t, "users_count")))
+	assert.Equal(
+		t,
+		strconv.FormatUint(uint64(owner.ID), 10),
+		outputs.str(t, "user_id"),
+	)
+	assert.Equal(
+		t,
+		owner.Username(),
+		outputs.str(t, "user_login_name"),
+	)
+	assert.Equal(
+		t,
+		"member",
+		outputs.str(t, "user_type"),
+	)
+	assert.Equal(
+		t,
+		srv.State().ListNodesByUser(types.UserID(owner.ID)).Len(),
+		int(outputs.num(t, "user_device_count")),
+	)
+	assert.Equal(
+		t,
+		srvUserCount(t, srv),
+		int(outputs.num(t, "users_count")),
+	)
 
 	// tailscale_4via6 is computed by the provider with no server call; assert it
 	// resolved to a Tailscale 4via6 address.
@@ -445,8 +543,111 @@ func apiv2UsersTerraform(t *testing.T, srv *servertest.TestServer, baseURL, apiK
 
 	// destroy removes only TF state; the users persist (they are data sources).
 	tf.run("destroy", "-auto-approve", "-no-color", "-input=false", "-parallelism=1")
-	assert.GreaterOrEqual(t, srvUserCount(t, srv), 1, "users persist across data-source destroy")
+	assert.GreaterOrEqual(
+		t,
+		srvUserCount(t, srv),
+		1,
+		"users persist across data-source destroy",
+	)
 }
+
+// aclValidateTFConfig is a policy whose own test fails: an allowed flow its
+// test asserts is denied.
+const aclValidateTFConfig = `
+resource "tailscale_acl" "policy" {
+  acl = jsonencode({
+    acls  = [{ action = "accept", src = ["*"], dst = ["*:*"] }]
+    tests = [{ src = "100.64.0.9", deny = ["100.64.0.1:22"] }]
+  })
+  overwrite_existing_content = true
+}
+`
+
+// apiv2ACLValidateTerraform proves the provider's plan-time check reaches
+// acl/validate: plan refuses a policy whose test fails, with headscale's
+// reason, and stores nothing.
+func apiv2ACLValidateTerraform(
+	t *testing.T,
+	version string,
+	srv *servertest.TestServer,
+	baseURL, apiKey string,
+) {
+	t.Helper()
+
+	before, err := srv.State().GetPolicy()
+	require.NoError(t, err)
+
+	tf := newTofu(t, version, baseURL, apiKey, aclValidateTFConfig)
+	tf.run("init", "-no-color", "-input=false")
+
+	out, err := tf.cmd("plan", "-no-color", "-input=false").CombinedOutput()
+	require.Errorf(t, err, "plan must refuse the policy:\n%s", out)
+	assert.Contains(t, string(out), "test(s) failed")
+
+	after, err := srv.State().GetPolicy()
+	require.NoError(t, err)
+	assert.Equal(t, before.Data, after.Data, "validate stores nothing")
+}
+
+// terraformProviderVersions are the tailscale/tailscale provider releases
+// the Terraform tests run against: the newest three, kept by tools/bump.
+// Committed rather than resolved at test time, so a new release arrives as a
+// bump pull request instead of failing unrelated ones.
+var terraformProviderVersions = []string{"0.29.2", "0.29.3", "0.30.0"}
+
+// providerACLValidate is the first provider release that validates
+// tailscale_acl at plan time, through acl/validate.
+const providerACLValidate = "0.29.3"
+
+// forEachProvider runs fn once per tested provider release, in parallel.
+func forEachProvider(t *testing.T, fn func(t *testing.T, version string)) {
+	t.Helper()
+
+	for _, version := range terraformProviderVersions {
+		t.Run(version, func(t *testing.T) {
+			t.Parallel()
+			fn(t, version)
+		})
+	}
+}
+
+// requireProvider skips t on a provider release older than since, the
+// first release with the feature under test.
+func requireProvider(t *testing.T, version, since string) {
+	t.Helper()
+
+	if semver.Compare("v"+version, "v"+since) < 0 {
+		t.Skipf("provider %s predates %s", version, since)
+	}
+}
+
+// tofuProviderBlock pins the provider release. newTofu writes it beside
+// every config, so no config names a version.
+const tofuProviderBlock = `
+terraform {
+  required_providers {
+    tailscale = {
+      source  = "tailscale/tailscale"
+      version = "%s"
+    }
+  }
+}
+
+provider "tailscale" {}
+`
+
+// tofuPluginCache is shared by every workspace, release and run, so each
+// release downloads once. tofu locks it against concurrent inits.
+var tofuPluginCache = sync.OnceValues(func() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+
+	dir = filepath.Join(dir, "headscale", "tofu-plugins")
+
+	return dir, os.MkdirAll(dir, 0o755)
+})
 
 // tofu binds a tofu binary, working dir, and env for a single workspace. cmd is
 // a closure capturing the looked-up binary so subprocess construction stays in
@@ -456,24 +657,50 @@ type tofu struct {
 	cmd func(args ...string) *exec.Cmd
 }
 
-func newTofu(t *testing.T, baseURL, apiKey, config string) *tofu {
+func newTofu(t *testing.T, version, baseURL, apiKey, config string) *tofu {
+	t.Helper()
+
+	return newTofuEnv(
+		t,
+		version,
+		config,
+		"TAILSCALE_BASE_URL="+baseURL,
+		"TAILSCALE_API_KEY="+apiKey,
+	)
+}
+
+// newTofuEnv writes a workspace for config on provider version. env carries
+// the provider's endpoint and credentials.
+func newTofuEnv(t *testing.T, version, config string, env ...string) *tofu {
 	t.Helper()
 
 	bin, err := exec.LookPath("tofu")
-	require.NoErrorf(t, err, "tofu is required for TestAPIv2 (provided by the nix dev shell)")
+	require.NoErrorf(t, err, "tofu is required (provided by the nix dev shell)")
+
+	cache, err := tofuPluginCache()
+	require.NoError(t, err)
 
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "main.tf"), []byte(config), 0o600))
-	require.NoError(t, os.MkdirAll(filepath.Join(dir, "plugin-cache"), 0o755))
-
-	env := append(
-		os.Environ(),
-		"TAILSCALE_BASE_URL="+baseURL,
-		"TAILSCALE_API_KEY="+apiKey,
-		"TAILSCALE_TAILNET=-",
-		// Keep provider plugins inside the temp dir so the run is self-contained.
-		"TF_PLUGIN_CACHE_DIR="+filepath.Join(dir, "plugin-cache"),
+	require.NoError(
+		t,
+		os.WriteFile(filepath.Join(dir, "main.tf"), []byte(config), 0o600),
 	)
+	require.NoError(
+		t,
+		os.WriteFile(
+			filepath.Join(dir, "provider.tf"),
+			fmt.Appendf(nil, tofuProviderBlock, version),
+			0o600,
+		),
+	)
+
+	env = append(os.Environ(), append(env,
+		"TAILSCALE_TAILNET=-",
+		"TF_PLUGIN_CACHE_DIR="+cache,
+		// Without a lock file tofu otherwise downloads again to record
+		// checksums, cache or not. A throwaway workspace has no lock file.
+		"TF_PLUGIN_CACHE_MAY_BREAK_DEPENDENCY_LOCK_FILE=true",
+	)...)
 
 	cmd := func(args ...string) *exec.Cmd {
 		c := exec.CommandContext(t.Context(), bin, args...)
@@ -500,15 +727,21 @@ func (tf *tofu) run(args ...string) string {
 func (tf *tofu) assertNoDrift() {
 	tf.t.Helper()
 
-	out, err := tf.cmd("plan", "-detailed-exitcode", "-no-color", "-input=false", "-parallelism=1").CombinedOutput()
+	out, err := tf.cmd("plan", "-detailed-exitcode", "-no-color", "-input=false", "-parallelism=1").
+		CombinedOutput()
 	if err == nil {
 		return
 	}
 
 	var exit *exec.ExitError
 	require.ErrorAsf(tf.t, err, &exit, "tofu plan\n%s", out)
-	require.Equalf(tf.t, 0, exit.ExitCode(),
-		"no-change plan after apply must be empty; drift means a provider read disagrees with desired state:\n%s", out)
+	require.Equalf(
+		tf.t,
+		0,
+		exit.ExitCode(),
+		"no-change plan after apply must be empty; drift means a provider read disagrees with desired state:\n%s",
+		out,
+	)
 }
 
 func (tf *tofu) outputs() tofuOutputs {
@@ -575,4 +808,100 @@ func (o tofuOutputs) jsonEq(t *testing.T, key string, want any) {
 	wantJSON, err := json.Marshal(want)
 	require.NoError(t, err)
 	require.JSONEq(t, string(wantJSON), string(o.raw(t, key)))
+}
+
+// TestAPIv2AuthKeyHoldsThePolicy: /api/v2 checks a key's tags under the lock
+// of every policy write. A create that comes while a policy that drops its
+// tag is being installed waits, and is refused once that policy is in.
+// Checked before the lock, it would pass under the old policy and store the
+// key after the new one was in.
+func TestAPIv2AuthKeyHoldsThePolicy(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t)
+	apiKey := srv.CreateAPIKey(t, srv.CreateUser(t, "apiv2-race"))
+
+	_, _, err := srv.State().
+		UpdatePolicy([]byte(`{"tagOwners": {"tag:ci": [], "tag:gone": []}}`))
+	require.NoError(t, err)
+
+	parked, release := make(chan struct{}), make(chan struct{})
+	installed := make(chan error, 1)
+
+	go func() {
+		_, _, err := srv.State().
+			UpdatePolicyIf(t.Context(), []byte(`{"tagOwners": {"tag:ci": []}}`), func(state.PolicyDocument) bool {
+				close(parked)
+				<-release
+
+				return true
+			})
+		installed <- err
+	}()
+
+	<-parked
+
+	type answer struct {
+		status int
+		body   string
+	}
+
+	created := make(chan answer, 1)
+
+	go func() {
+		req, err := http.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			srv.URL+"/api/v2/tailnet/-/keys",
+			strings.NewReader(
+				`{"capabilities": {"devices": {"create": {"tags": ["tag:gone"], "reusable": false, "ephemeral": false, "preauthorized": true}}}, "expirySeconds": 3600}`,
+			),
+		)
+		if err != nil {
+			created <- answer{body: err.Error()}
+
+			return
+		}
+
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+
+		hc := &http.Client{Transport: &http.Transport{DialContext: srv.MemNet().Dial}}
+
+		resp, err := hc.Do(req)
+		if err != nil {
+			created <- answer{body: err.Error()}
+
+			return
+		}
+		defer resp.Body.Close()
+
+		body, _ := io.ReadAll(resp.Body)
+		created <- answer{status: resp.StatusCode, body: string(body)}
+	}()
+
+	select {
+	case a := <-created:
+		t.Fatalf("the create did not wait for the policy write: %d %s", a.status, a.body)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	close(release)
+	require.NoError(t, <-installed)
+
+	a := <-created
+	require.Equal(t, http.StatusBadRequest, a.status, a.body)
+	require.Contains(t, a.body, "tag:gone")
+
+	keys, err := srv.State().ListPreAuthKeys()
+	require.NoError(t, err)
+
+	for _, k := range keys {
+		require.NotContains(
+			t,
+			k.Tags,
+			"tag:gone",
+			"no key was stored for a tag the policy dropped",
+		)
+	}
 }

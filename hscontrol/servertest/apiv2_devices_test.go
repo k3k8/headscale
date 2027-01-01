@@ -1,7 +1,11 @@
 package servertest_test
 
 import (
+	"cmp"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -13,6 +17,7 @@ import (
 
 	"github.com/juanfont/headscale/hscontrol/servertest"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/types/testcapture"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,7 +57,11 @@ func goClient(t *testing.T, baseURL, apiKey string) *tsclient.Client {
 // srvNodeView reads the node straight from the server's NodeStore — the
 // authoritative state between client steps. Handlers mutate the NodeStore
 // synchronously before responding, so a read right after a 2xx is consistent.
-func srvNodeView(t *testing.T, srv *servertest.TestServer, id types.NodeID) types.NodeView {
+func srvNodeView(
+	t *testing.T,
+	srv *servertest.TestServer,
+	id types.NodeID,
+) types.NodeView {
 	t.Helper()
 
 	v, ok := srv.State().GetNodeByID(id)
@@ -80,7 +89,12 @@ func nodeListed(srv *servertest.TestServer, id types.NodeID) bool {
 // validating each mutation three ways: the tool's own get-after-set, the
 // server-side NodeStore, and (where relevant) permutations. Tagging is done late
 // because it clears user ownership; delete is last.
-func apiv2DevicesGoClient(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string, id types.NodeID) {
+func apiv2DevicesGoClient(
+	t *testing.T,
+	srv *servertest.TestServer,
+	baseURL, apiKey string,
+	id types.NodeID,
+) {
 	t.Helper()
 
 	ctx := t.Context()
@@ -118,9 +132,16 @@ func apiv2DevicesGoClient(t *testing.T, srv *servertest.TestServer, baseURL, api
 	require.NoError(t, err)
 	assert.Contains(t, routes.Enabled, "10.0.0.0/24")
 	assert.Contains(t, approvedRoutesOf(srvNodeView(t, srv, id)), "10.0.0.0/24")
-	assert.Empty(t, srvNodeView(t, srv, id).AnnouncedRoutes(), "route enabled without being announced")
+	assert.Empty(
+		t,
+		srvNodeView(t, srv, id).AnnouncedRoutes().AsSlice(),
+		"route enabled without being announced",
+	)
 
-	require.NoError(t, dr.SetSubnetRoutes(ctx, deviceID, []string{"10.0.0.0/24", "192.168.0.0/24"}))
+	require.NoError(
+		t,
+		dr.SetSubnetRoutes(ctx, deviceID, []string{"10.0.0.0/24", "192.168.0.0/24"}),
+	)
 	approved := approvedRoutesOf(srvNodeView(t, srv, id))
 	assert.Contains(t, approved, "10.0.0.0/24")
 	assert.Contains(t, approved, "192.168.0.0/24")
@@ -137,22 +158,31 @@ func apiv2DevicesGoClient(t *testing.T, srv *servertest.TestServer, baseURL, api
 	require.NoError(t, err)
 	require.True(t, srvNodeView(t, srv, id).Expiry().Valid())
 
-	require.NoError(t, dr.SetKey(ctx, deviceID, tsclient.DeviceKey{KeyExpiryDisabled: true}))
+	require.NoError(
+		t,
+		dr.SetKey(ctx, deviceID, tsclient.DeviceKey{KeyExpiryDisabled: true}),
+	)
 	dev, err = dr.Get(ctx, deviceID)
 	require.NoError(t, err)
 	assert.True(t, dev.KeyExpiryDisabled)
-	assert.False(t, srvNodeView(t, srv, id).Expiry().Valid())
+	assert.True(t, srvNodeView(t, srv, id).KeyExpiryDisabled())
+	assert.True(t, srvNodeView(t, srv, id).Expiry().Valid(), "the time is kept")
 
-	// Re-enable is a no-op; expiry stays cleared.
-	require.NoError(t, dr.SetKey(ctx, deviceID, tsclient.DeviceKey{KeyExpiryDisabled: false}))
-	assert.False(t, srvNodeView(t, srv, id).Expiry().Valid())
+	require.NoError(
+		t,
+		dr.SetKey(ctx, deviceID, tsclient.DeviceKey{KeyExpiryDisabled: false}),
+	)
+	assert.False(t, srvNodeView(t, srv, id).KeyExpiryDisabled())
 
-	// SetTags — flips ownership to the tags; the user is dropped.
+	// SetTags — flips ownership to the tags; the user is dropped, and the
+	// device shows the login that made its key.
+	joinedBy := dev.User
+
 	require.NoError(t, dr.SetTags(ctx, deviceID, []string{"tag:ci"}))
 	dev, err = dr.Get(ctx, deviceID)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"tag:ci"}, dev.Tags)
-	assert.Equal(t, types.TaggedDevices.Username(), dev.User)
+	assert.Equal(t, joinedBy, dev.User)
 	n := srvNodeView(t, srv, id)
 	assert.True(t, n.IsTagged())
 	assert.Equal(t, []string{"tag:ci"}, n.Tags().AsSlice())
@@ -168,13 +198,20 @@ func apiv2DevicesGoClient(t *testing.T, srv *servertest.TestServer, baseURL, api
 	require.NoError(t, err)
 	assert.True(t, dev.Authorized)
 
-	require.Error(t, dr.SetAuthorized(ctx, deviceID, false), "de-authorization is unsupported")
-	assert.True(t, srvNodeView(t, srv, id).Valid(), "rejected de-auth left the node present")
+	require.NoError(t, dr.SetAuthorized(ctx, deviceID, false))
+	assert.False(t, srvNodeView(t, srv, id).Approved())
+	require.NoError(t, dr.SetAuthorized(ctx, deviceID, true))
+	assert.True(t, srvNodeView(t, srv, id).Approved())
 
 	// Delete — gone from the tool and the server.
 	require.NoError(t, dr.Delete(ctx, deviceID))
 	_, err = dr.Get(ctx, deviceID)
-	assert.Truef(t, tsclient.IsNotFound(err), "get after delete should be 404, got %v", err)
+	assert.Truef(
+		t,
+		tsclient.IsNotFound(err),
+		"get after delete should be 404, got %v",
+		err,
+	)
 
 	_, ok := srv.State().GetNodeByID(id)
 	assert.False(t, ok, "deleted node is gone server-side")
@@ -228,11 +265,18 @@ type tscliRun func(args ...string) string
 // tscliRunner returns runners for tscli against the local server: one that
 // requires success, and one that tolerates a non-zero exit (for the expected
 // 404 after a delete).
-func tscliRunner(t *testing.T, baseURL, apiKey string) (tscliRun, func(args ...string) error) {
+func tscliRunner(
+	t *testing.T,
+	baseURL, apiKey string,
+) (tscliRun, func(args ...string) error) {
 	t.Helper()
 
 	bin, err := exec.LookPath("tscli")
-	require.NoErrorf(t, err, "tscli is required for TestAPIv2 (provided by the nix dev shell)")
+	require.NoErrorf(
+		t,
+		err,
+		"tscli is required for TestAPIv2 (provided by the nix dev shell)",
+	)
 
 	env := append(
 		os.Environ(),
@@ -268,7 +312,12 @@ func tscliRunner(t *testing.T, baseURL, apiKey string) (tscliRun, func(args ...s
 
 // apiv2DevicesTSCLI drives the device verbs through tscli, asserting each
 // mutation via get-after-set (tscli's own json output) and the server NodeStore.
-func apiv2DevicesTSCLI(t *testing.T, srv *servertest.TestServer, baseURL, apiKey string, id types.NodeID) {
+func apiv2DevicesTSCLI(
+	t *testing.T,
+	srv *servertest.TestServer,
+	baseURL, apiKey string,
+	id types.NodeID,
+) {
 	t.Helper()
 
 	run, runAllowErr := tscliRunner(t, baseURL, apiKey)
@@ -279,15 +328,37 @@ func apiv2DevicesTSCLI(t *testing.T, srv *servertest.TestServer, baseURL, apiKey
 
 	// Name.
 	run("set", "device", "name", "--device", deviceID, "--name", "renamed-tscli")
-	assert.Contains(t, run("get", "device", "--device", deviceID, "-o", "json"), "renamed-tscli")
+	assert.Contains(
+		t,
+		run("get", "device", "--device", deviceID, "-o", "json"),
+		"renamed-tscli",
+	)
 	assert.Equal(t, "renamed-tscli", srvNodeView(t, srv, id).GivenName())
 
 	// Routes — one, two, then exit (both families).
 	run("set", "device", "routes", "--device", deviceID, "--route", "10.0.0.0/24")
-	assert.Contains(t, run("list", "routes", "--device", deviceID, "-o", "json"), "10.0.0.0/24")
-	assert.Contains(t, approvedRoutesOf(srvNodeView(t, srv, id)), "10.0.0.0/24")
+	assert.Contains(
+		t,
+		run("list", "routes", "--device", deviceID, "-o", "json"),
+		"10.0.0.0/24",
+	)
+	assert.Contains(
+		t,
+		approvedRoutesOf(srvNodeView(t, srv, id)),
+		"10.0.0.0/24",
+	)
 
-	run("set", "device", "routes", "--device", deviceID, "--route", "10.0.0.0/24", "--route", "192.168.0.0/24")
+	run(
+		"set",
+		"device",
+		"routes",
+		"--device",
+		deviceID,
+		"--route",
+		"10.0.0.0/24",
+		"--route",
+		"192.168.0.0/24",
+	)
 
 	approved := approvedRoutesOf(srvNodeView(t, srv, id))
 	assert.Contains(t, approved, "10.0.0.0/24")
@@ -305,8 +376,12 @@ func apiv2DevicesTSCLI(t *testing.T, srv *servertest.TestServer, baseURL, apiKey
 	require.NoError(t, err)
 
 	run("set", "device", "key", "--device", deviceID, "--disable-expiry")
-	assert.Contains(t, run("get", "device", "--device", deviceID, "-o", "json"), `"keyExpiryDisabled": true`)
-	assert.False(t, srvNodeView(t, srv, id).Expiry().Valid())
+	assert.Contains(
+		t,
+		run("get", "device", "--device", deviceID, "-o", "json"),
+		`"keyExpiryDisabled": true`,
+	)
+	assert.True(t, srvNodeView(t, srv, id).KeyExpiryDisabled())
 
 	// Tags — flips to tag ownership.
 	run("set", "device", "tags", "--device", deviceID, "--tag", "tag:ci")
@@ -318,11 +393,19 @@ func apiv2DevicesTSCLI(t *testing.T, srv *servertest.TestServer, baseURL, apiKey
 
 	// Authorization — approve is a no-op success.
 	run("set", "device", "authorization", "--device", deviceID, "--approve")
-	assert.Contains(t, run("get", "device", "--device", deviceID, "-o", "json"), `"authorized": true`)
+	assert.Contains(
+		t,
+		run("get", "device", "--device", deviceID, "-o", "json"),
+		`"authorized": true`,
+	)
 
 	// Delete — gone from tscli and the server.
 	run("delete", "device", "--device", deviceID)
-	require.Error(t, runAllowErr("get", "device", "--device", deviceID, "-o", "json"), "get after delete should fail")
+	require.Error(
+		t,
+		runAllowErr("get", "device", "--device", deviceID, "-o", "json"),
+		"get after delete should fail",
+	)
 
 	_, ok := srv.State().GetNodeByID(id)
 	assert.False(t, ok)
@@ -353,17 +436,6 @@ func apiv2SettingsTSCLI(t *testing.T, baseURL, apiKey string) {
 // devicesACLTFConfig exercises Terraform device + ACL data sources AND resources.
 // %s is the test node's hostname (the tailscale_device data source key).
 const devicesACLTFConfig = `
-terraform {
-  required_providers {
-    tailscale = {
-      source  = "tailscale/tailscale"
-      version = "~> 0.21"
-    }
-  }
-}
-
-provider "tailscale" {}
-
 resource "tailscale_acl" "policy" {
   acl = jsonencode({
     tagOwners = { "tag:ci" = ["apiv2@"] }
@@ -417,10 +489,16 @@ output "enabled_routes" { value = tailscale_device_subnet_routes.dut.routes }
 // outputs (read path) against the server truth, and the resulting server state
 // (write path). parallelism=1 avoids racing concurrent mutations on the one
 // shared node.
-func apiv2DevicesACLTerraform(t *testing.T, srv *servertest.TestServer, baseURL, apiKey, hostname string, id types.NodeID) {
+func apiv2DevicesACLTerraform(
+	t *testing.T,
+	version string,
+	srv *servertest.TestServer,
+	baseURL, apiKey, hostname string,
+	id types.NodeID,
+) {
 	t.Helper()
 
-	tf := newTofu(t, baseURL, apiKey, fmt.Sprintf(devicesACLTFConfig, hostname))
+	tf := newTofu(t, version, baseURL, apiKey, fmt.Sprintf(devicesACLTFConfig, hostname))
 
 	tf.run("init", "-no-color", "-input=false")
 	tf.run("apply", "-auto-approve", "-no-color", "-input=false", "-parallelism=1")
@@ -428,7 +506,11 @@ func apiv2DevicesACLTerraform(t *testing.T, srv *servertest.TestServer, baseURL,
 	// Data sources resolved to real values that match the server.
 	outputs := tf.outputs()
 	assert.Equal(t, strconv.FormatUint(uint64(id), 10), outputs.str(t, "dut_node_id"))
-	assert.ElementsMatch(t, srvNodeView(t, srv, id).IPsAsString(), outputs.strSlice(t, "dut_addresses"))
+	assert.ElementsMatch(
+		t,
+		srvNodeView(t, srv, id).IPsAsString(),
+		outputs.strSlice(t, "dut_addresses"),
+	)
 	outputs.jsonEq(t, "dut_authorized", true)
 	assert.Equal(t, srv.State().ListNodes().Len(), int(outputs.num(t, "device_count")))
 	assert.Contains(t, outputs.str(t, "acl_hujson"), "tag:ci")
@@ -454,4 +536,281 @@ func apiv2DevicesACLTerraform(t *testing.T, srv *servertest.TestServer, baseURL,
 
 	_, ok := srv.State().GetNodeByID(id)
 	assert.True(t, ok, "data-source node persists across destroy")
+}
+
+// TestAPIV2TaggedDeviceUserCompat replays the setup step of the user-role
+// capture, where odin and freya each join an untagged and a tag:server node
+// with keys they minted, and compares each device's user and tags in
+// headscale's v2 device list with SaaS's.
+//
+// Test data source: testdata/steps/user-role.hujson, loaded by name; its
+// role steps are TestUserChangeDispatchCompat's.
+func TestAPIV2TaggedDeviceUserCompat(t *testing.T) {
+	t.Parallel()
+
+	t.Run(userRoleID, func(t *testing.T) {
+		t.Parallel()
+
+		c := readStepCapture(t, userRoleID)
+		r := newStepReplay(t, c)
+		step := c.Steps[0]
+		require.Equal(t, userRoleSetup, step.Name)
+		requireUserRoleResult(t, step)
+
+		r.applyUserRole(t, step)
+
+		evaluated := map[string]bool{}
+		holdChecks(
+			t,
+			mapStreamSkipReasons,
+			userRoleID+"/"+step.Name+"/",
+			deviceListChecks(t, r, step),
+			evaluated,
+		)
+
+		for k := range mapStreamSkipReasons {
+			if strings.HasPrefix(k, userRoleID+"/") && deviceListCheck(k) &&
+				!evaluated[k] {
+				t.Errorf("skip entry %q names no check", k)
+			}
+		}
+	})
+}
+
+// TestNoChangePolicyWrite: SaaS sent nothing for the accepted writes in
+// policy-api that changed nothing. An approval to skip an SSH check must also
+// outlive such a write, as any rewrite by a gitops tool would otherwise drop it.
+func TestNoChangePolicyWrite(t *testing.T) {
+	t.Parallel()
+
+	const (
+		policy = `{"tagOwners":{"tag:server":["odin@"]},"acls":[{"action":"accept","src":["*"],"dst":["*:*"]}]}`
+		other  = `{"tagOwners":{"tag:server":["odin@"]},"acls":[{"action":"accept","src":["*"],"dst":["tag:server:22"]}]}`
+	)
+
+	srv := servertest.NewServer(t)
+	odin := srv.CreateUser(t, "odin")
+	key := srv.CreateAPIKey(t, odin)
+
+	post := func(body string) {
+		req := httptest.NewRequestWithContext(
+			t.Context(),
+			http.MethodPost,
+			"/api/v2/tailnet/-/acl",
+			strings.NewReader(body),
+		)
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/hujson")
+
+		rec := httptest.NewRecorder()
+		srv.App.HTTPHandler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	}
+
+	post(policy)
+
+	desk := servertest.NewClient(
+		t,
+		srv,
+		"desk",
+		servertest.WithUser(odin),
+	)
+	server := servertest.NewClient(
+		t,
+		srv,
+		"server",
+		servertest.WithUser(odin),
+		servertest.WithTags("tag:server"),
+	)
+	desk.WaitForPeers(t, 1, 20*time.Second)
+	server.WaitForPeers(t, 1, 20*time.Second)
+
+	//nolint:gosec // test node IDs are small
+	src := types.NodeID(desk.Netmap().SelfNode.ID())
+	//nolint:gosec // test node IDs are small
+	dst := types.NodeID(server.Netmap().SelfNode.ID())
+	srv.State().SetLastSSHAuth(src, dst)
+
+	// Late frames from the joins settle first.
+	var frames, steady int
+
+	require.Eventually(t, func() bool {
+		if n := desk.Frames(); n != frames {
+			frames, steady = n, 0
+
+			return false
+		}
+
+		steady++
+
+		return steady >= 10
+	}, 20*time.Second, 200*time.Millisecond, "frames settle after the joins")
+
+	post(policy)
+
+	assert.Never(
+		t,
+		func() bool { return desk.Frames() != frames },
+		2*time.Second,
+		100*time.Millisecond,
+		"frames after a write that changes nothing",
+	)
+
+	_, kept := srv.State().GetLastSSHAuth(src, dst)
+	assert.True(t, kept, "SSH check approval after a write that changes nothing")
+
+	post(other)
+
+	assert.Eventually(
+		t,
+		func() bool { return desk.Frames() > frames },
+		10*time.Second,
+		100*time.Millisecond,
+		"a write that changes the policy still reaches clients",
+	)
+
+	_, kept = srv.State().GetLastSSHAuth(src, dst)
+	assert.False(t, kept, "a changed policy drops SSH check approvals")
+}
+
+// TestAPIV2DevicePresence: Tailscale's SDK says lastSeen is nil while connected,
+// but SaaS sends it on every device, so a tool reads it without a nil check.
+func TestAPIV2DevicePresence(t *testing.T) {
+	t.Parallel()
+
+	// Clients dial the in-memory network, so the SDK gets its own listener.
+	srv := servertest.NewServer(t)
+	api := httptest.NewServer(srv.App.HTTPHandler())
+	t.Cleanup(api.Close)
+
+	owner := srv.CreateUser(t, "apiv2")
+	apiKey := srv.CreateAPIKey(t, owner)
+	client := servertest.NewClient(t, srv, "presence", servertest.WithUser(owner))
+
+	read := func(c *assert.CollectT) *tsclient.Device {
+		devices, err := goClient(t, api.URL, apiKey).Devices().List(t.Context())
+		if err != nil {
+			assert.Fail(c, "listing devices", err.Error())
+
+			return nil
+		}
+
+		if !assert.Len(c, devices, 1) {
+			return nil
+		}
+
+		return &devices[0]
+	}
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		d := read(c)
+		if d == nil {
+			return
+		}
+
+		assert.True(c, d.ConnectedToControl)
+
+		if assert.NotNil(c, d.LastSeen) {
+			assert.WithinDuration(c, time.Now(), d.LastSeen.Time, time.Minute)
+		}
+	}, 20*time.Second, 200*time.Millisecond, "connected device")
+
+	client.Disconnect(t)
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		d := read(c)
+		if d == nil {
+			return
+		}
+
+		assert.False(c, d.ConnectedToControl)
+		assert.NotNil(c, d.LastSeen)
+	}, 30*time.Second, 200*time.Millisecond, "device that left")
+}
+
+// deviceListChecks compares, per device in the step's device list, its user,
+// SaaS emails mapped to user names, its tags, whether it is connected, and
+// whether it has a last seen time.
+func deviceListChecks(t *testing.T, r *stepReplay, step testcapture.Step) []stepCheck {
+	t.Helper()
+
+	hsDevice := func(alias string) (saasDevice, string) {
+		nodes := r.machineNodes(alias)
+		if len(nodes) != 1 {
+			return saasDevice{}, fmt.Sprintf("devices %d", len(nodes))
+		}
+
+		status, body := r.call(
+			t,
+			http.MethodGet,
+			"/api/v2/tailnet/-/devices?fields=all",
+			nil,
+		)
+		if status != http.StatusOK {
+			return saasDevice{}, fmt.Sprintf("status %d", status)
+		}
+
+		var list struct {
+			Devices []saasDevice `json:"devices"`
+		}
+		require.NoError(t, json.Unmarshal(body, &list))
+
+		for _, d := range list.Devices {
+			if d.ID == nodes[0].StringID() {
+				return d, ""
+			}
+		}
+
+		return saasDevice{}, "not listed"
+	}
+
+	devices := stepDevices(t, step)
+	checks := make([]stepCheck, 0, 4*len(devices))
+
+	for _, d := range devices {
+		x := deviceLabelAlias(d.ID)
+		user, ok := captureUserNames[d.User]
+		require.True(
+			t,
+			ok,
+			"%s: %s's user %q is not a capture user",
+			step.Name,
+			x,
+			d.User,
+		)
+
+		checks = append(
+			checks,
+			stepCheck{x + "/device-user", user, func() string {
+				got, missing := hsDevice(x)
+
+				return cmp.Or(missing, got.User)
+			}},
+			stepCheck{x + "/device-tags", sortedStrings(d.Tags), func() string {
+				got, missing := hsDevice(x)
+
+				return cmp.Or(missing, sortedStrings(got.Tags))
+			}},
+			stepCheck{
+				x + "/device-connected",
+				strconv.FormatBool(d.ConnectedToControl),
+				func() string {
+					got, missing := hsDevice(x)
+
+					return cmp.Or(missing, strconv.FormatBool(got.ConnectedToControl))
+				},
+			},
+			stepCheck{
+				x + "/device-last-seen",
+				strconv.FormatBool(d.LastSeen != nil),
+				func() string {
+					got, missing := hsDevice(x)
+
+					return cmp.Or(missing, strconv.FormatBool(got.LastSeen != nil))
+				},
+			},
+		)
+	}
+
+	return checks
 }

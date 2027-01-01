@@ -7,7 +7,7 @@ provides on overview of Headscale's feature and compatibility with the Tailscale
 - [x] Full "base" support of Tailscale's features
 - [x] [Node registration](../ref/registration.md)
     - [x] [Web authentication](../ref/registration.md#web-authentication)
-    - [x] [Pre authenticated key](../ref/registration.md#pre-authenticated-key)
+    - [x] [Auth key](../ref/registration.md#auth-key)
 - [x] [DNS](../ref/dns.md)
     - [x] [MagicDNS](https://tailscale.com/docs/features/magicdns)
     - [x] [Global and restricted nameservers (split DNS)](https://tailscale.com/docs/reference/dns-in-tailscale#nameservers)
@@ -23,6 +23,7 @@ provides on overview of Headscale's feature and compatibility with the Tailscale
     - [x] [Route filtering with Via](https://tailscale.com/docs/features/access-control/grants/grants-via)
 - [x] Dual stack (IPv4 and IPv6)
 - [x] Ephemeral nodes
+- [x] [Client updates](clients.md#update-clients)
 - [x] Embedded [DERP server](../ref/derp.md)
 - [x] [Peer relays](https://tailscale.com/docs/features/peer-relay)
 - [x] [Policy](../ref/policy.md) ([GitHub label "policy"](https://github.com/juanfont/headscale/labels/policy%20%F0%9F%93%9D))

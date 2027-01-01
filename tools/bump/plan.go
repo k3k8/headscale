@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 )
 
 // cmdPlan resolves every upstream the bump reads and prints the gap against
@@ -22,25 +24,31 @@ func cmdPlan(ctx context.Context) error {
 }
 
 func planLines(ctx context.Context, r *repo) []string {
-	lines := []string{"flake.lock: `nix flake update` moves nixpkgs, flake-utils and flake-checks"}
+	return slices.Concat(
+		[]string{"tack: `tack update` moves nixpkgs, flake-utils, kranix and go"},
+		planBuilders(ctx, r),
+		planLockstep(ctx, r),
+		planImages(ctx, r),
+		[]string{planProviders(ctx, r)},
+	)
+}
 
-	lines = append(lines, planBuilders(ctx, r)...)
-	lines = append(lines, planLockstep(ctx, r)...)
-	lines = append(lines, planImages(ctx, r)...)
-
-	if version, err := oapiVersion(r); err != nil { //nolint:noinlineerr
-		lines = append(lines, "oapi-codegen: "+err.Error())
-	} else if latest, err := latestVersion(ctx, "github.com/oapi-codegen/oapi-codegen/v2", version); err != nil { //nolint:noinlineerr
-		lines = append(lines, "oapi-codegen: "+err.Error())
-	} else {
-		lines = append(lines, gap("Makefile oapi-codegen", version, latest))
+func planProviders(ctx context.Context, r *repo) string {
+	have, err := currentProviders(r)
+	if err != nil {
+		return "Terraform provider: " + err.Error()
 	}
 
-	return lines
+	want, err := newestProviders(ctx)
+	if err != nil {
+		return "Terraform provider: " + err.Error()
+	}
+
+	return gap("Terraform provider", strings.Join(have, ", "), strings.Join(want, ", "))
 }
 
 func planImages(ctx context.Context, r *repo) []string {
-	defs := imageBumps()
+	defs := append(imageBumps(), androidBumps()...)
 	lines := make([]string, 0, len(defs))
 
 	for _, def := range defs {
@@ -87,7 +95,10 @@ func planBuilders(ctx context.Context, r *repo) []string {
 		return []string{err.Error()}
 	}
 
-	lines = append(lines, fmt.Sprintf("go: go.mod %s, devShell %s, tailscale main %s", ourGo, nixGo, tsGo))
+	lines = append(
+		lines,
+		fmt.Sprintf("go: go.mod %s, devShell %s, tailscale main %s", ourGo, nixGo, tsGo),
+	)
 
 	for _, set := range []struct {
 		pins []goPin
@@ -135,7 +146,8 @@ func planLockstep(ctx context.Context, r *repo) []string {
 		want := have
 
 		if pair.target == "" {
-			if latest, err := latestVersion(ctx, pair.owner, have); err == nil { //nolint:noinlineerr
+			//nolint:noinlineerr
+			if latest, err := latestVersion(ctx, pair.owner, have); err == nil {
 				want = latest
 			}
 		}
@@ -154,7 +166,11 @@ func planLockstep(ctx context.Context, r *repo) []string {
 			continue
 		}
 
-		lines = append(lines, gap(pair.owner, have, want), gap(pair.dep+" (pinned by "+pair.owner+")", haveDep, partner))
+		lines = append(
+			lines,
+			gap(pair.owner, have, want),
+			gap(pair.dep+" (pinned by "+pair.owner+")", haveDep, partner),
+		)
 	}
 
 	return lines

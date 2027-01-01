@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -23,7 +22,7 @@ import (
 	"tailscale.com/derp"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/envknob"
-	"tailscale.com/net/stun"
+	"tailscale.com/net/stunserver"
 	"tailscale.com/net/wsconn"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
@@ -49,9 +48,13 @@ var debugUseDERPIP = envknob.Bool("HEADSCALE_DEBUG_DERP_USE_IP")
 // clients that cannot be handed a CA (tailscale-rs, Android) still get TLS
 // DERP, and Go clients get the :443 noise fallback they switch to after a
 // recent dial.
-var DebugInsecureTLSListenAddr = envknob.RegisterString("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR")
+var DebugInsecureTLSListenAddr = envknob.RegisterString(
+	"HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR",
+)
 
-var errInsecureTLSPortZero = errors.New("HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR needs a fixed port: DERP clients cannot follow :0")
+var errInsecureTLSPortZero = errors.New(
+	"HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR needs a fixed port: DERP clients cannot follow :0",
+)
 
 type DERPServer struct {
 	serverURL     string
@@ -66,9 +69,10 @@ func NewDERPServer(
 	cfg *types.DERPConfig,
 ) (*DERPServer, error) {
 	log.Trace().Caller().Msg("creating new embedded DERP server")
-	server := derpserver.New(derpKey, util.TSLogfWrapper()) // nolint // zerolinter complains
+	// nolint // zerolinter complains
+	server := derpserver.New(derpKey, util.TSLogfWrapper())
 
-	if cfg.ServerVerifyClients {
+	if cfg.Server.VerifyClients {
 		server.SetVerifyClientURL(DerpVerifyScheme + "://verify")
 		server.SetVerifyClientURLFailOpen(false)
 	}
@@ -79,6 +83,12 @@ func NewDERPServer(
 		cfg:           cfg,
 		tailscaleDERP: server,
 	}, nil
+}
+
+// Close disconnects every DERP client. Their connections are hijacked, so
+// shutting down the HTTP server does not reach them.
+func (d *DERPServer) Close() error {
+	return d.tailscaleDERP.Close()
 }
 
 func (d *DERPServer) GenerateRegion() (tailcfg.DERPRegion, error) {
@@ -111,7 +121,10 @@ func (d *DERPServer) GenerateRegion() (tailcfg.DERPRegion, error) {
 	if addr := DebugInsecureTLSListenAddr(); addr != "" {
 		port, err = types.PortFromAddr(addr)
 		if err != nil {
-			return tailcfg.DERPRegion{}, fmt.Errorf("parsing HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR: %w", err)
+			return tailcfg.DERPRegion{}, fmt.Errorf(
+				"parsing HEADSCALE_DEBUG_INSECURE_TLS_LISTEN_ADDR: %w",
+				err,
+			)
 		}
 
 		// Clients read DERPPort 0 as 443, not as the random port :0 binds.
@@ -126,34 +139,39 @@ func (d *DERPServer) GenerateRegion() (tailcfg.DERPRegion, error) {
 	if debugUseDERPIP {
 		ips, err := new(net.Resolver).LookupIPAddr(context.Background(), host)
 		if err != nil {
-			log.Error().Caller().Err(err).Msgf("failed to resolve DERP hostname %s to IP, using hostname", host)
+			log.Error().
+				Caller().
+				Err(err).
+				Msgf("failed to resolve DERP hostname %s to IP, using hostname", host)
 		} else if len(ips) > 0 {
 			// Use the first IP address
 			ipStr := ips[0].IP.String()
-			log.Info().Caller().Msgf("HEADSCALE_DEBUG_DERP_USE_IP: resolved %s to %s", host, ipStr)
+			log.Info().
+				Caller().
+				Msgf("HEADSCALE_DEBUG_DERP_USE_IP: resolved %s to %s", host, ipStr)
 			host = ipStr
 		}
 	}
 
 	localDERPregion := tailcfg.DERPRegion{
-		RegionID:   d.cfg.ServerRegionID,
-		RegionCode: d.cfg.ServerRegionCode,
-		RegionName: d.cfg.ServerRegionName,
+		RegionID:   d.cfg.Server.RegionID,
+		RegionCode: d.cfg.Server.RegionCode,
+		RegionName: d.cfg.Server.RegionName,
 		Nodes: []*tailcfg.DERPNode{
 			{
-				Name:     d.cfg.ServerRegionID.String(),
-				RegionID: d.cfg.ServerRegionID,
+				Name:     d.cfg.Server.RegionID.String(),
+				RegionID: d.cfg.Server.RegionID,
 				HostName: host,
 				DERPPort: port,
-				IPv4:     d.cfg.IPv4,
-				IPv6:     d.cfg.IPv6,
+				IPv4:     d.cfg.Server.IPv4,
+				IPv6:     d.cfg.Server.IPv6,
 
 				InsecureForTests: insecure,
 			},
 		},
 	}
 
-	_, portSTUNStr, err := net.SplitHostPort(d.cfg.STUNAddr)
+	_, portSTUNStr, err := net.SplitHostPort(string(d.cfg.Server.STUNAddr))
 	if err != nil {
 		return tailcfg.DERPRegion{}, err
 	}
@@ -239,12 +257,20 @@ func (d *DERPServer) serveWebsocket(writer http.ResponseWriter, req *http.Reques
 	defer websocketConn.Close(websocket.StatusInternalError, "closing")
 
 	if websocketConn.Subprotocol() != "derp" {
-		websocketConn.Close(websocket.StatusPolicyViolation, "client must speak the derp subprotocol")
+		websocketConn.Close(
+			websocket.StatusPolicyViolation,
+			"client must speak the derp subprotocol",
+		)
 
 		return
 	}
 
-	wc := wsconn.NetConn(req.Context(), websocketConn, websocket.MessageBinary, req.RemoteAddr)
+	wc := wsconn.NetConn(
+		req.Context(),
+		websocketConn,
+		websocket.MessageBinary,
+		req.RemoteAddr,
+	)
 	brw := bufio.NewReadWriter(bufio.NewReader(wc), bufio.NewWriter(wc))
 	d.tailscaleDERP.Accept(req.Context(), wc, brw, req.RemoteAddr)
 }
@@ -291,13 +317,16 @@ func (d *DERPServer) servePlain(writer http.ResponseWriter, req *http.Request) {
 	if !fastStart {
 		pubKey := d.key.Public()
 		pubKeyStr, _ := pubKey.MarshalText() //nolint
-		fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\n"+
-			"Upgrade: DERP\r\n"+
-			"Connection: Upgrade\r\n"+
-			"Derp-Version: %v\r\n"+
-			"Derp-Public-Key: %s\r\n\r\n",
+		fmt.Fprintf(
+			conn,
+			"HTTP/1.1 101 Switching Protocols\r\n"+
+				"Upgrade: DERP\r\n"+
+				"Connection: Upgrade\r\n"+
+				"Derp-Version: %v\r\n"+
+				"Derp-Public-Key: %s\r\n\r\n",
 			derp.ProtocolVersion,
-			string(pubKeyStr))
+			string(pubKeyStr),
+		)
 	}
 
 	d.tailscaleDERP.Accept(req.Context(), netConn, conn, netConn.RemoteAddr().String())
@@ -378,74 +407,28 @@ func DERPBootstrapDNSHandler(
 	}
 }
 
-// ServeSTUN starts a STUN server on the configured addr.
-func (d *DERPServer) ServeSTUN() {
-	packetConn, err := new(net.ListenConfig).ListenPacket(context.Background(), "udp", d.cfg.STUNAddr)
+// ListenSTUN binds a STUN server on the configured addr; the caller runs its
+// Serve, which returns once ctx is cancelled. It uses Tailscale's stunserver
+// so replies match what Tailscale's own derpers send.
+func (d *DERPServer) ListenSTUN(ctx context.Context) (*stunserver.STUNServer, error) {
+	srv := stunserver.New(ctx)
+
+	err := srv.Listen(string(d.cfg.Server.STUNAddr))
 	if err != nil {
-		log.Fatal().Msgf("failed to open STUN listener: %v", err)
+		return nil, &types.ListenerBindError{
+			Listener: "STUN",
+			YAMLKey:  "derp.server.stun_listen_addr",
+			Addr:     string(d.cfg.Server.STUNAddr),
+			Err:      err,
+		}
 	}
 
-	log.Info().Msgf("stun server started at %s", packetConn.LocalAddr())
-
-	udpConn, ok := packetConn.(*net.UDPConn)
-	if !ok {
-		log.Fatal().Msg("stun listener is not a UDP listener")
-	}
-
-	serverSTUNListener(context.Background(), udpConn)
+	return srv, nil
 }
 
-func serverSTUNListener(ctx context.Context, packetConn *net.UDPConn) {
-	var buf [64 << 10]byte
-
-	for {
-		bytesRead, udpAddr, err := packetConn.ReadFromUDP(buf[:])
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-
-			log.Error().Caller().Err(err).Msgf("stun ReadFrom")
-
-			// Rate limit error logging - wait before retrying, but respect context cancellation
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(time.Second):
-			}
-
-			continue
-		}
-
-		log.Trace().Caller().Msgf("stun request from %v", udpAddr)
-
-		pkt := buf[:bytesRead]
-		if !stun.Is(pkt) {
-			log.Trace().Caller().Msgf("udp packet is not stun")
-
-			continue
-		}
-
-		txid, err := stun.ParseBindingRequest(pkt)
-		if err != nil {
-			log.Trace().Caller().Err(err).Msgf("stun parse error")
-
-			continue
-		}
-
-		addr, _ := netip.AddrFromSlice(udpAddr.IP)
-		res := stun.Response(txid, netip.AddrPortFrom(addr, uint16(udpAddr.Port))) //nolint:gosec // port is always <=65535
-
-		_, err = packetConn.WriteTo(res, udpAddr)
-		if err != nil {
-			log.Trace().Caller().Err(err).Msgf("issue writing to UDP")
-
-			continue
-		}
-	}
-}
-
-func NewDERPVerifyTransport(handleVerifyRequest func(*http.Request, io.Writer) error) *DERPVerifyTransport {
+func NewDERPVerifyTransport(
+	handleVerifyRequest func(*http.Request, io.Writer) error,
+) *DERPVerifyTransport {
 	return &DERPVerifyTransport{
 		handleVerifyRequest: handleVerifyRequest,
 	}

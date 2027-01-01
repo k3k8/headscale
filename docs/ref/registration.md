@@ -20,8 +20,8 @@ node is owned by a Headscale user and a tagged node is owned by a tag. Tagged de
 
 ## Registration methods
 
-There are two main ways to register new nodes, [web authentication](#web-authentication) and [registration with a pre
-authenticated key](#pre-authenticated-key). Both methods can be used to register personal and tagged nodes.
+There are two main ways to register new nodes, [web authentication](#web-authentication) and [registration with an auth
+key](#auth-key). Both methods can be used to register personal and tagged nodes.
 
 ### Web authentication
 
@@ -52,11 +52,11 @@ headscale users create <USER>
     on your Headscale server and it also prints the Auth ID required to approve the node:
 
     ```console
-    headscale auth register --user <USER> --auth-id <AUTH_ID>
+    headscale auth register <AUTH_ID> <USER>
     ```
 
     Congrations, the registration of your personal node is complete and it should be listed as "online" in the output of
-    `headscale nodes list`. The "User" column displays `<USER>` as the owner of the node.
+    `headscale nodes list`. The `OWNER` column displays `<USER>` as the owner of the node.
 
 === "Tagged devices"
 
@@ -83,19 +83,19 @@ headscale users create <USER>
     on your Headscale server and it also prints the Auth ID required to approve the node:
 
     ```console
-    headscale auth register --user <USER> --auth-id <AUTH_ID>
+    headscale auth register <AUTH_ID> <USER>
     ```
 
     Headscale checks that `<USER>` is allowed to register a node with the specified tag(s) and then transfers ownership
     of the new node to the special user `tagged-devices`. The registration of a tagged node is complete and it should be
-    listed as "online" in the output of `headscale nodes list`. The "User" column displays `tagged-devices` as the owner
-    of the node. See the "Tags" column for the list of assigned tags.
+    listed as "online" in the output of `headscale nodes list`. The `OWNER` column displays the tags that own the
+    node.
 
-### Pre authenticated key
+### Auth key
 
-Registration with a pre authenticated key (or auth key) is a non-interactive way to register a new node. The Headscale
-administrator creates a preauthkey upfront and this preauthkey can then be used to register a node non-interactively.
-Its best suited for automation.
+Registration with an auth key (or pre authenticated key) is a non-interactive way to register a new node. The Headscale
+administrator creates an auth key upfront and this auth key can then be used to register a node non-interactively. Its
+best suited for automation.
 
 === "Personal devices"
 
@@ -105,41 +105,89 @@ Its best suited for automation.
     headscale users create <USER>
     ```
 
-    Create a new pre authenticated key for your user, by name or by the `<USER_ID>` that `headscale user list` shows:
+    Create a new auth key for your user, either by user name or user id (see `headscale users list`):
 
     ```console
-    headscale preauthkeys create --user <USER>
+    headscale auth keys create <USER>
     ```
 
-    The above prints a pre authenticated key with the default settings (can be used once and is valid for one hour). Use
-    this auth key to register a node non-interactively:
+    The above prints an auth key with the default settings (can be used once and is valid for one hour). Use this auth
+    key to register a node non-interactively:
 
     ```console
-    tailscale up --login-server <YOUR_HEADSCALE_URL> --authkey <YOUR_AUTH_KEY>
+    tailscale up --login-server <YOUR_HEADSCALE_URL> --auth-key <YOUR_AUTH_KEY>
     ```
 
     Congrations, the registration of your personal node is complete and it should be listed as "online" in the output of
-    `headscale nodes list`. The "User" column displays `<USER>` as the owner of the node.
+    `headscale nodes list`. The `OWNER` column displays `<USER>` as the owner of the node.
 
 === "Tagged devices"
 
-    Create a new pre authenticated key and provide at least one tag:
+    Create a new auth key owned by at least one tag, as a comma separated list:
 
     ```console
-    headscale preauthkeys create --tags tag:<TAG>
+    headscale auth keys create tag:<TAG>
     ```
 
-    The above prints a pre authenticated key with the default settings (can be used once and is valid for one hour). Use
-    this auth key to register a node non-interactively. You don't need to provide the `--advertise-tags` parameter as
-    the tags are automatically read from the pre authenticated key. Advertising a subset of the key's tags is accepted;
-    any other tag is rejected:
+    The above prints an auth key with the default settings (can be used once and is valid for one hour). Use this auth
+    key to register a node non-interactively. You don't need to provide the `--advertise-tags` parameter as the tags are
+    automatically read from the auth key. Advertising a subset of the key's tags is accepted; any other tag is rejected:
 
     ```console
-    tailscale up --login-server <YOUR_HEADSCALE_URL> --authkey <YOUR_AUTH_KEY>
+    tailscale up --login-server <YOUR_HEADSCALE_URL> --auth-key <YOUR_AUTH_KEY>
     ```
 
     The registration of a tagged node is complete and it should be listed as "online" in the output of
-    `headscale nodes list`. The "User" column displays `tagged-devices` as the owner of the node. See the "Tags" column for the list of
-    assigned tags.
+    `headscale nodes list`. The `OWNER` column displays the tags that own the node.
+
+## Device approval
+
+With device approval a new device registers but waits until an administrator approves it. It is off by default. Turn it
+on in the configuration and restart Headscale:
+
+```yaml title="config.yaml"
+node:
+  device_approval: true
+```
+
+A device that waits is registered and connected to Headscale, but it is not part of the tailnet: it has no peers, no
+peer sees it, its MagicDNS name does not resolve, it gets no DNS configuration or certificate, it serves no routes and the embedded DERP server refuses it when
+`derp.server.verify_clients` is on. On the device, `tailscale status` reports that
+it is not yet approved; it starts to work as soon as it is approved, without a new login.
+`tailscale up` prints a link to `<server_url>/admin`. Headscale shows approval instructions there when `node.device_approval`
+is enabled. When the setting is disabled, `/admin` returns `404`, even for a manually unapproved device.
+
+What happens to a new device depends on how it registers:
+
+| Registration method                                | New device                                        |
+| -------------------------------------------------- | ------------------------------------------------- |
+| [Web authentication](#web-authentication)          | Approved: `headscale auth register` is the review |
+| [OpenID Connect](oidc.md)                          | Waits                                             |
+| [Auth key](#auth-key)                              | Waits                                             |
+| [Auth key](#auth-key) created with `--preapproved` | Approved                                          |
+
+List the devices that wait, approve one, or take an approval back:
+
+```console
+headscale nodes list --filter approved=false
+headscale nodes approve <NODE>
+headscale nodes unapprove <NODE>
+```
+
+Create a pre-approved key for devices that must join unattended. The flag is accepted whether device approval is on or
+off; existing keys are not pre-approved.
+
+```console
+headscale auth keys create <OWNER> --preapproved
+```
+
+Approval belongs to the device, not to the node. Each user who logs in on a device gets a node of their own; approving
+or unapproving one of them changes all of them, and a later login on a device keeps the decision the device has. Two
+logins approve a device again: `headscale auth register`, and a new login with a pre-approved key. Revoke the key
+before you unapprove a device that holds one. The decision is stored with the nodes of the device; a device whose
+nodes are all deleted is a new device when it comes back.
+
+Devices registered before the upgrade, or while device approval was off, are approved. Turning the option on or off
+changes no existing device, so a device that was unapproved stays unapproved. Key expiry is separate and still applies.
 
 [^1]: [Ensure that the Headscale username does not end with `@`.](oidc.md#reference-a-user-in-the-policy)

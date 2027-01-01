@@ -68,8 +68,13 @@ func TestGivenNameFromHostinfo(t *testing.T) {
 
 			hi := &tailcfg.Hostinfo{Hostname: tt.hostname, DeviceModel: tt.model}
 			if got := GivenNameFromHostinfo(tt.hostname, hi); got != tt.want {
-				t.Errorf("GivenNameFromHostinfo(%q, %q) = %q, want %q",
-					tt.hostname, tt.model, got, tt.want)
+				t.Errorf(
+					"GivenNameFromHostinfo(%q, %q) = %q, want %q",
+					tt.hostname,
+					tt.model,
+					got,
+					tt.want,
+				)
 			}
 		})
 	}
@@ -93,8 +98,12 @@ func TestGivenNameFromHostinfoMatchesSanitize(t *testing.T) {
 
 		hi := &tailcfg.Hostinfo{Hostname: hostname, DeviceModel: "iPhone16,1"}
 		if got := GivenNameFromHostinfo(hostname, hi); got != want {
-			t.Errorf("GivenNameFromHostinfo(%q) = %q, want SanitizeHostname result %q",
-				hostname, got, want)
+			t.Errorf(
+				"GivenNameFromHostinfo(%q) = %q, want SanitizeHostname result %q",
+				hostname,
+				got,
+				want,
+			)
 		}
 
 		if got := GivenNameFromHostinfo(hostname, nil); got != want {

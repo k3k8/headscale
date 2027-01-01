@@ -7,9 +7,12 @@ import (
 	"gorm.io/gorm"
 )
 
-// credentialsDDLSQLite matches schema.sql byte-for-byte (the squibble digest is
-// the SQLite source of truth). Only revoked legacy rows may lack a hash, and
-// every stored hash format ($sha256$, $argon2id$, bcrypt $2a$) starts with '$'.
+// credentialsDDLSQLite is the table as 202609231200-create-credentials made
+// it, and stays so: a committed migration never changes, so a later column
+// comes by its own migration (schema.sql, the SQLite source of truth for the
+// squibble digest, holds the table as the last one leaves it). Only revoked
+// legacy rows may lack a hash, and every stored hash format ($sha256$,
+// $argon2id$, bcrypt $2a$) starts with '$'.
 // TODO(kradalby): in 0.31, with the credentials migration, tighten
 // chk_credentials_hash to hash NOT NULL (needs a migration clearing the
 // hashless revoked rows).
@@ -32,6 +35,7 @@ const credentialsDDLSQLite = `CREATE TABLE credentials(
   created_at datetime,
   expiration datetime,
   revoked datetime,
+  created_by_token numeric DEFAULT false,
 
   CONSTRAINT fk_credentials_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL,
   CONSTRAINT chk_credentials_hash CHECK(hash IS NOT NULL OR revoked IS NOT NULL),
@@ -59,6 +63,7 @@ const credentialsDDLPostgres = `CREATE TABLE credentials(
   created_at timestamptz,
   expiration timestamptz,
   revoked timestamptz,
+  created_by_token boolean DEFAULT false,
 
   CONSTRAINT fk_credentials_user FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE SET NULL,
   CONSTRAINT chk_credentials_hash CHECK(hash IS NOT NULL OR revoked IS NOT NULL),
@@ -124,7 +129,8 @@ func migrateToCredentials(tx *gorm.DB) error {
 	// Legacy plaintext pre-auth keys (no prefix) land as hashless revoked
 	// placeholders here; hashLegacyPreAuthKeys then hashes the ones that still
 	// carry their key so they keep working.
-	err := tx.Exec(`INSERT INTO credentials
+	err := tx.Exec(
+		`INSERT INTO credentials
   (id, kind, identifier, hash, user_id, description, reusable, ephemeral, used, tags, expiration, revoked, created_at)
 SELECT id, ?,
   CASE WHEN prefix IS NULL OR prefix = '' THEN 'legacy-id-' || id ELSE prefix END,
@@ -133,7 +139,9 @@ SELECT id, ?,
   CASE WHEN prefix IS NULL OR prefix = '' OR hash IS NULL
     THEN COALESCE(revoked, CURRENT_TIMESTAMP) ELSE revoked END,
   created_at
-FROM pre_auth_keys`, types.CredentialPreAuthKey).Error
+FROM pre_auth_keys`,
+		types.CredentialPreAuthKey,
+	).Error
 	if err != nil {
 		return fmt.Errorf("backfilling pre-auth keys: %w", err)
 	}
@@ -151,24 +159,33 @@ FROM pre_auth_keys`, types.CredentialPreAuthKey).Error
 		return err
 	}
 
-	err = tx.Exec(`INSERT INTO credentials (kind, identifier, hash, user_id, last_seen, expiration, revoked, created_at)
+	err = tx.Exec(
+		`INSERT INTO credentials (kind, identifier, hash, user_id, last_seen, expiration, revoked, created_at)
 SELECT ?, prefix, hash, `+ownerOrNull+`, last_seen, expiration, `+revokedIfNoHash+`, created_at
-FROM api_keys ORDER BY id`, types.CredentialAPIKey).Error
+FROM api_keys ORDER BY id`,
+		types.CredentialAPIKey,
+	).Error
 	if err != nil {
 		return fmt.Errorf("backfilling api keys: %w", err)
 	}
 
-	err = tx.Exec(`INSERT INTO credentials (kind, identifier, hash, scopes, tags, description, user_id, revoked, created_at)
+	err = tx.Exec(
+		`INSERT INTO credentials (kind, identifier, hash, scopes, tags, description, user_id, revoked, created_at)
 SELECT ?, client_id, secret_hash, scopes, tags, description, `+ownerOrNull+`,
   CASE WHEN secret_hash IS NULL THEN COALESCE(revoked, CURRENT_TIMESTAMP) ELSE revoked END, created_at
-FROM oauth_clients ORDER BY id`, types.CredentialOAuthClient).Error
+FROM oauth_clients ORDER BY id`,
+		types.CredentialOAuthClient,
+	).Error
 	if err != nil {
 		return fmt.Errorf("backfilling oauth clients: %w", err)
 	}
 
-	err = tx.Exec(`INSERT INTO credentials (kind, identifier, hash, client_id, scopes, tags, expiration, revoked, created_at)
+	err = tx.Exec(
+		`INSERT INTO credentials (kind, identifier, hash, client_id, scopes, tags, expiration, revoked, created_at)
 SELECT ?, prefix, hash, client_id, scopes, tags, expiration, `+revokedIfNoHash+`, created_at
-FROM oauth_access_tokens ORDER BY id`, types.CredentialOAuthToken).Error
+FROM oauth_access_tokens ORDER BY id`,
+		types.CredentialOAuthToken,
+	).Error
 	if err != nil {
 		return fmt.Errorf("backfilling oauth access tokens: %w", err)
 	}
@@ -216,9 +233,15 @@ WHERE (prefix IS NULL OR prefix = '') AND key IS NOT NULL AND key != ''`).
 	}
 
 	for _, k := range keys {
-		err := tx.Exec(`UPDATE credentials
+		err := tx.Exec(
+			`UPDATE credentials
 SET identifier = ?, hash = ?, revoked = (SELECT revoked FROM pre_auth_keys WHERE id = ?)
-WHERE id = ?`, legacyAuthKeyIdentifier(k.Key), hashSecret(k.Key), k.ID, k.ID).Error
+WHERE id = ?`,
+			legacyAuthKeyIdentifier(k.Key),
+			hashSecret(k.Key),
+			k.ID,
+			k.ID,
+		).Error
 		if err != nil {
 			return fmt.Errorf("hashing legacy pre-auth key %d: %w", k.ID, err)
 		}
@@ -236,7 +259,9 @@ WHERE id = ?`, legacyAuthKeyIdentifier(k.Key), hashSecret(k.Key), k.ID, k.ID).Er
 // TODO(kradalby): remove in 0.31 with the credentials migration.
 func retargetNodesAuthKeyFK(tx *gorm.DB) error {
 	if tx.Name() != "sqlite" {
-		err := tx.Exec(`ALTER TABLE nodes DROP CONSTRAINT IF EXISTS fk_nodes_auth_key`).Error
+		err := tx.Exec(
+			`ALTER TABLE nodes DROP CONSTRAINT IF EXISTS fk_nodes_auth_key`,
+		).Error
 		if err != nil {
 			return fmt.Errorf("dropping nodes auth_key constraint: %w", err)
 		}
@@ -327,8 +352,11 @@ WHERE schemaname = current_schema()
 		return fmt.Errorf("reading pre_auth_keys id sequence: %w", err)
 	}
 
-	err = tx.Exec(`SELECT setval(pg_get_serial_sequence('credentials','id'),
-GREATEST((SELECT COALESCE(MAX(id), 0) FROM credentials), ?, 1))`, last).Error
+	err = tx.Exec(
+		`SELECT setval(pg_get_serial_sequence('credentials','id'),
+GREATEST((SELECT COALESCE(MAX(id), 0) FROM credentials), ?, 1))`,
+		last,
+	).Error
 	if err != nil {
 		return fmt.Errorf("advancing credentials id sequence: %w", err)
 	}
@@ -343,7 +371,8 @@ func sqliteSequence(tx *gorm.DB, table string) (int64, error) {
 	var seq int64
 
 	err := tx.Raw(`SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = ?`, table).
-		Scan(&seq).Error
+		Scan(&seq).
+		Error
 	if err != nil {
 		return 0, fmt.Errorf("reading %s sequence: %w", table, err)
 	}
@@ -355,7 +384,11 @@ func sqliteSequence(tx *gorm.DB, table string) (int64, error) {
 //
 // TODO(kradalby): remove in 0.31 with the credentials migration.
 func raiseSQLiteSequence(tx *gorm.DB, table string, seq int64) error {
-	res := tx.Exec(`UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?`, seq, table)
+	res := tx.Exec(
+		`UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = ?`,
+		seq,
+		table,
+	)
 	if res.Error == nil && res.RowsAffected == 0 && seq > 0 {
 		// No row yet: nothing has been inserted into table.
 		res = tx.Exec(`INSERT INTO sqlite_sequence(name, seq) VALUES(?, ?)`, table, seq)

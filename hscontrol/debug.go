@@ -8,11 +8,13 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/arl/statsviz"
+	"github.com/juanfont/headscale/hscontrol/config"
 	"github.com/juanfont/headscale/hscontrol/templates"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/types/change"
@@ -66,7 +68,12 @@ func writeJSON(w http.ResponseWriter, v any) {
 // writeDebug renders a debug endpoint as JSON or text/plain depending on the
 // request's Accept header. JSON is produced only when explicitly requested;
 // text/plain is the default for backward compatibility.
-func writeDebug(w http.ResponseWriter, r *http.Request, jsonVal func() any, textVal func() string) {
+func writeDebug(
+	w http.ResponseWriter,
+	r *http.Request,
+	jsonVal func() any,
+	textVal func() string,
+) {
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {
 		writeJSON(w, jsonVal())
 		return
@@ -77,137 +84,273 @@ func writeDebug(w http.ResponseWriter, r *http.Request, jsonVal func() any, text
 	_, _ = w.Write([]byte(textVal()))
 }
 
+func (h *Headscale) debugHostGuard(next http.Handler) http.Handler {
+	normalize := func(host string) string {
+		name, _, err := net.SplitHostPort(host)
+		if err == nil {
+			host = name
+		}
+
+		return strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	}
+
+	allowed := []string{"localhost", normalize(string(h.cfg.MetricsAddr))}
+
+	serverURL, err := url.Parse(h.cfg.ServerURL)
+	if err == nil {
+		allowed = append(allowed, normalize(serverURL.Hostname()))
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			next.ServeHTTP(w, r)
+
+			return
+		}
+
+		host := normalize(r.Host)
+
+		if isAllowedDebugHost(host, allowed) {
+			next.ServeHTTP(w, r)
+
+			return
+		}
+
+		http.Error(
+			w,
+			"debug host not allowed; use localhost, an IP address, "+
+				"or the server_url or metrics_listen_addr host",
+			http.StatusForbidden,
+		)
+	})
+}
+
+func isAllowedDebugHost(host string, allowed []string) bool {
+	_, err := netip.ParseAddr(host)
+	if host == "" {
+		return false
+	}
+
+	return err == nil || slices.Contains(allowed, host)
+}
+
 func (h *Headscale) debugHTTPServer() *http.Server {
 	debugMux := http.NewServeMux()
 	debug := tsweb.Debugger(debugMux)
 
 	// State overview endpoint
-	debug.Handle("overview", "State overview", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeDebug(w, r, func() any { return h.state.DebugOverviewJSON() }, h.state.DebugOverview)
-	}))
+	debug.Handle(
+		"overview",
+		"State overview",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeDebug(
+				w,
+				r,
+				func() any { return h.state.DebugOverviewJSON() },
+				h.state.DebugOverview,
+			)
+		}),
+	)
 
 	// Configuration endpoint
-	debug.Handle("config", "Current configuration", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, h.state.DebugConfig())
-	}))
-
-	// Policy endpoint
-	debug.Handle("policy", "Current policy", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		policy, err := h.state.DebugPolicy()
-		if err != nil {
-			httpError(w, err)
-			return
-		}
-		// Policy data is HuJSON, which is a superset of JSON
-		// Set content type based on Accept header preference
-		acceptHeader := r.Header.Get("Accept")
-		if strings.Contains(acceptHeader, "application/json") {
-			w.Header().Set("Content-Type", "application/json")
-		} else {
-			w.Header().Set("Content-Type", "text/plain")
-		}
-
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(policy))
-	}))
-
-	// Filter rules endpoint
-	debug.Handle("filter", "Current filter rules", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		filter, err := h.state.DebugFilter()
-		if err != nil {
-			httpError(w, err)
-			return
-		}
-
-		writeJSON(w, filter)
-	}))
-
-	// SSH policies endpoint
-	debug.Handle("ssh", "SSH policies per node", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, h.state.DebugSSHPolicies())
-	}))
-
-	// DERP map endpoint
-	debug.Handle("derp", "DERP map configuration", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeDebug(w, r, func() any { return h.state.DebugDERPJSON() }, h.state.DebugDERPMap)
-	}))
-
-	// [state.NodeStore] endpoint
-	debug.Handle("nodestore", "NodeStore information", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeDebug(w, r, func() any { return h.state.DebugNodeStoreJSON() }, h.state.DebugNodeStore)
-	}))
-
-	// Registration cache endpoint
-	debug.Handle("registration-cache", "Registration cache information", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, h.state.DebugRegistrationCache())
-	}))
-
-	// Routes endpoint
-	debug.Handle("routes", "Primary routes", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeDebug(w, r, func() any { return h.state.DebugRoutes() }, h.state.DebugRoutesString)
-	}))
-
-	// Policy manager endpoint
-	debug.Handle("policy-manager", "Policy manager state", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeDebug(w, r, func() any { return h.state.DebugPolicyManagerJSON() }, h.state.DebugPolicyManager)
-	}))
-
-	debug.Handle("mapresponses", "Map responses for all nodes", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		res, err := h.mapBatcher.DebugMapResponses()
-		if err != nil {
-			httpError(w, err)
-			return
-		}
-
-		if res == nil {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("HEADSCALE_DEBUG_DUMP_MAPRESPONSE_PATH not set"))
-
-			return
-		}
-
-		writeJSON(w, res)
-	}))
-
-	// [mapper.Batcher] endpoint
-	debug.Handle("batcher", "Batcher connected nodes", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeDebug(w, r, func() any { return h.debugBatcherJSON() }, h.debugBatcher)
-	}))
-
-	// Ping endpoint: sends a [tailcfg.PingRequest] to a node and waits for it to respond.
-	// Supports POST (form submit) and GET with ?node= (clickable quick-ping links).
-	debug.Handle("ping", "Ping a node to check connectivity", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var (
-			query  string
-			result *templates.PingResult
-		)
-
-		switch r.Method {
-		case http.MethodPost:
-			r.Body = http.MaxBytesReader(w, r.Body, 4096) //nolint:mnd
-
-			err := r.ParseForm()
+	debug.Handle(
+		"config",
+		"Current configuration",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			out, err := config.Marshal(h.cfg.Running(), ".json")
 			if err != nil {
-				http.Error(w, "bad form data", http.StatusBadRequest)
+				httpError(w, err)
 				return
 			}
 
-			query = r.FormValue("node")
-			result = h.doPing(r.Context(), query)
-		case http.MethodGet:
-			// Support ?node= for auto-ping links from other debug pages.
-			if q := r.URL.Query().Get("node"); q != "" {
-				query = q
-				result = h.doPing(r.Context(), query)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(out)
+		}),
+	)
+
+	// Policy endpoint
+	debug.Handle(
+		"policy",
+		"Current policy",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			policy, err := h.state.DebugPolicy()
+			if err != nil {
+				httpError(w, err)
+				return
 			}
-		}
+			// Policy data is HuJSON, which is a superset of JSON
+			// Set content type based on Accept header preference
+			acceptHeader := r.Header.Get("Accept")
+			if strings.Contains(acceptHeader, "application/json") {
+				w.Header().Set("Content-Type", "application/json")
+			} else {
+				w.Header().Set("Content-Type", "text/plain")
+			}
 
-		nodes := h.connectedNodesList()
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(policy))
+		}),
+	)
 
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte(templates.PingPage(query, result, nodes).Render())) //nolint:gosec // G705: templ component auto-escapes
-	}))
+	// Filter rules endpoint
+	debug.Handle(
+		"filter",
+		"Current filter rules",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			filter, err := h.state.DebugFilter()
+			if err != nil {
+				httpError(w, err)
+				return
+			}
+
+			writeJSON(w, filter)
+		}),
+	)
+
+	// SSH policies endpoint
+	debug.Handle(
+		"ssh",
+		"SSH policies per node",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, h.state.DebugSSHPolicies())
+		}),
+	)
+
+	// DERP map endpoint
+	debug.Handle(
+		"derp",
+		"DERP map configuration",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeDebug(
+				w,
+				r,
+				func() any { return h.state.DebugDERPJSON() },
+				h.state.DebugDERPMap,
+			)
+		}),
+	)
+
+	// [state.NodeStore] endpoint
+	debug.Handle(
+		"nodestore",
+		"NodeStore information",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeDebug(
+				w,
+				r,
+				func() any { return h.state.DebugNodeStoreJSON() },
+				h.state.DebugNodeStore,
+			)
+		}),
+	)
+
+	// Registration cache endpoint
+	debug.Handle(
+		"registration-cache",
+		"Registration cache information",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, h.state.DebugRegistrationCache())
+		}),
+	)
+
+	// Routes endpoint
+	debug.Handle(
+		"routes",
+		"Primary routes",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeDebug(
+				w,
+				r,
+				func() any { return h.state.DebugRoutes() },
+				h.state.DebugRoutesString,
+			)
+		}),
+	)
+
+	// Policy manager endpoint
+	debug.Handle(
+		"policy-manager",
+		"Policy manager state",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeDebug(
+				w,
+				r,
+				func() any { return h.state.DebugPolicyManagerJSON() },
+				h.state.DebugPolicyManager,
+			)
+		}),
+	)
+
+	debug.Handle(
+		"mapresponses",
+		"Map responses for all nodes",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			res, err := h.mapBatcher.DebugMapResponses()
+			if err != nil {
+				httpError(w, err)
+				return
+			}
+
+			if res == nil {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("HEADSCALE_DEBUG_DUMP_MAPRESPONSE_PATH not set"))
+
+				return
+			}
+
+			writeJSON(w, res)
+		}),
+	)
+
+	// [mapper.Batcher] endpoint
+	debug.Handle(
+		"batcher",
+		"Batcher connected nodes",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeDebug(w, r, func() any { return h.debugBatcherJSON() }, h.debugBatcher)
+		}),
+	)
+
+	// Ping endpoint: sends a [tailcfg.PingRequest] to a node and waits for it to respond.
+	// Supports POST (form submit) and GET with ?node= (clickable quick-ping links).
+	debug.Handle(
+		"ping",
+		"Ping a node to check connectivity",
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var (
+				query  string
+				result *templates.PingResult
+			)
+
+			switch r.Method {
+			case http.MethodPost:
+				r.Body = http.MaxBytesReader(w, r.Body, 4096) //nolint:mnd
+
+				err := r.ParseForm()
+				if err != nil {
+					http.Error(w, "bad form data", http.StatusBadRequest)
+					return
+				}
+
+				query = r.FormValue("node")
+				result = h.doPing(r.Context(), query)
+			case http.MethodGet:
+				// Support ?node= for auto-ping links from other debug pages.
+				if q := r.URL.Query().Get("node"); q != "" {
+					query = q
+					result = h.doPing(r.Context(), query)
+				}
+			}
+
+			nodes := h.connectedNodesList()
+
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			//nolint:gosec // G705: templ component auto-escapes
+			_, _ = w.Write([]byte(templates.PingPage(query, result, nodes).Render()))
+		}),
+	)
 
 	// [statsviz.Register] would mount handlers directly on the raw mux,
 	// bypassing the access gate. Build the server by hand and wrap
@@ -223,8 +366,8 @@ func (h *Headscale) debugHTTPServer() *http.Server {
 	debugMux.Handle("/metrics", promhttp.Handler())
 
 	debugHTTPServer := &http.Server{
-		Addr:         h.cfg.MetricsAddr,
-		Handler:      securityHeaders(debugMux),
+		Addr:         string(h.cfg.MetricsAddr),
+		Handler:      securityHeaders(h.debugHostGuard(debugMux)),
 		ReadTimeout:  types.HTTPTimeout,
 		WriteTimeout: 0,
 	}
@@ -276,7 +419,13 @@ func (h *Headscale) debugBatcher() string {
 		}
 
 		if node.activeConnections > 0 {
-			fmt.Fprintf(&sb, "Node %d:\t%s (%d connections)\n", node.id, status, node.activeConnections)
+			fmt.Fprintf(
+				&sb,
+				"Node %d:\t%s (%d connections)\n",
+				node.id,
+				status,
+				node.activeConnections,
+			)
 		} else {
 			fmt.Fprintf(&sb, "Node %d:\t%s\n", node.id, status)
 		}

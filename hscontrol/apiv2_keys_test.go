@@ -35,6 +35,10 @@ func newKeyTestAPI(t *testing.T) (*Headscale, humatest.TestAPI) {
 
 	app := createTestApp(t)
 
+	// A key may only carry tags the policy defines.
+	_, _, err := app.state.UpdatePolicy([]byte(`{"tagOwners":{"tag:test":[]}}`))
+	require.NoError(t, err)
+
 	_, api := humatest.New(t, apiv2.Config())
 	apiv2.Register(api, apiv2.Backend{State: app.state})
 
@@ -141,7 +145,11 @@ func TestAPIv2Key_Create_Tagged(t *testing.T) {
 		Capabilities:  *taggedCaps("tag:test"),
 		Tags:          []string{"tag:test"},
 	}
-	if diff := cmp.Diff(want, created, cmpopts.IgnoreFields(apiv2.Key{}, "ID", "Key", "Created", "Expires")); diff != "" {
+	if diff := cmp.Diff(
+		want,
+		created,
+		cmpopts.IgnoreFields(apiv2.Key{}, "ID", "Key", "Created", "Expires"),
+	); diff != "" {
 		t.Errorf("created key mismatch (-want +got):\n%s", diff)
 	}
 
@@ -173,7 +181,9 @@ func TestAPIv2Key_Create_Permutations(t *testing.T) {
 		{
 			name: "single-use",
 			req: apiv2.CreateKeyRequest{Capabilities: &apiv2.KeyCapabilities{
-				Devices: apiv2.KeyDeviceCapabilities{Create: apiv2.KeyDeviceCreateCapabilities{Tags: []string{"tag:test"}}},
+				Devices: apiv2.KeyDeviceCapabilities{
+					Create: apiv2.KeyDeviceCreateCapabilities{Tags: []string{"tag:test"}},
+				},
 			}},
 			wantSeconds: 7776000,
 		},
@@ -186,24 +196,32 @@ func TestAPIv2Key_Create_Permutations(t *testing.T) {
 		{
 			name: "ephemeral",
 			req: apiv2.CreateKeyRequest{Capabilities: &apiv2.KeyCapabilities{
-				Devices: apiv2.KeyDeviceCapabilities{Create: apiv2.KeyDeviceCreateCapabilities{
-					Ephemeral: true,
-					Tags:      []string{"tag:test"},
-				}},
+				Devices: apiv2.KeyDeviceCapabilities{
+					Create: apiv2.KeyDeviceCreateCapabilities{
+						Ephemeral: true,
+						Tags:      []string{"tag:test"},
+					},
+				},
 			}},
 			wantEphemeral: true,
 			wantSeconds:   7776000,
 		},
 		{
-			name:         "with description",
-			req:          apiv2.CreateKeyRequest{Description: "ci", Capabilities: taggedCaps("tag:test")},
+			name: "with description",
+			req: apiv2.CreateKeyRequest{
+				Description:  "ci",
+				Capabilities: taggedCaps("tag:test"),
+			},
 			wantReusable: true,
 			wantDesc:     "ci",
 			wantSeconds:  7776000,
 		},
 		{
-			name:         "explicit expiry",
-			req:          apiv2.CreateKeyRequest{ExpirySeconds: 3600, Capabilities: taggedCaps("tag:test")},
+			name: "explicit expiry",
+			req: apiv2.CreateKeyRequest{
+				ExpirySeconds: 3600,
+				Capabilities:  taggedCaps("tag:test"),
+			},
 			wantReusable: true,
 			wantSeconds:  3600,
 		},
@@ -214,9 +232,21 @@ func TestAPIv2Key_Create_Permutations(t *testing.T) {
 			app, api := newKeyTestAPI(t)
 
 			created := createKey(t, api, tt.req)
-			assert.Equal(t, tt.wantReusable, created.Capabilities.Devices.Create.Reusable)
-			assert.Equal(t, tt.wantEphemeral, created.Capabilities.Devices.Create.Ephemeral)
-			assert.Equal(t, tt.wantDesc, created.Description)
+			assert.Equal(
+				t,
+				tt.wantReusable,
+				created.Capabilities.Devices.Create.Reusable,
+			)
+			assert.Equal(
+				t,
+				tt.wantEphemeral,
+				created.Capabilities.Devices.Create.Ephemeral,
+			)
+			assert.Equal(
+				t,
+				tt.wantDesc,
+				created.Description,
+			)
 			assert.InDelta(t, tt.wantSeconds, float64(created.ExpirySeconds), 2)
 
 			pak := srvKey(t, app, created.ID)
@@ -225,7 +255,12 @@ func TestAPIv2Key_Create_Permutations(t *testing.T) {
 			assert.Equal(t, tt.wantDesc, pak.Description)
 			require.NotNil(t, pak.CreatedAt)
 			require.NotNil(t, pak.Expiration)
-			assert.InDelta(t, tt.wantSeconds, pak.Expiration.Sub(*pak.CreatedAt).Seconds(), 2)
+			assert.InDelta(
+				t,
+				tt.wantSeconds,
+				pak.Expiration.Sub(*pak.CreatedAt).Seconds(),
+				2,
+			)
 		})
 	}
 }
@@ -249,7 +284,11 @@ func TestAPIv2Key_Get(t *testing.T) {
 		Capabilities:  *taggedCaps("tag:test"),
 		Tags:          []string{"tag:test"},
 	}
-	if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(apiv2.Key{}, "Created", "Expires")); diff != "" {
+	if diff := cmp.Diff(
+		want,
+		got,
+		cmpopts.IgnoreFields(apiv2.Key{}, "Created", "Expires"),
+	); diff != "" {
 		t.Errorf("got key mismatch (-want +got):\n%s", diff)
 	}
 
@@ -281,31 +320,49 @@ func TestAPIv2Key_List(t *testing.T) {
 func TestAPIv2Key_Delete(t *testing.T) {
 	app, api := newKeyTestAPI(t)
 
-	created := createKey(t, api, apiv2.CreateKeyRequest{Capabilities: taggedCaps("tag:test")})
+	created := createKey(
+		t,
+		api,
+		apiv2.CreateKeyRequest{Capabilities: taggedCaps("tag:test")},
+	)
 
 	require.Equal(t, http.StatusOK, api.Delete("/api/v2/tailnet/-/keys/"+created.ID).Code)
 
 	// DELETE soft-revokes (Tailscale-faithful): the key stays retrievable with
-	// invalid set and a revoked timestamp, and is still listed.
+	// invalid set and a revoked timestamp, but listings leave it out.
 	got := getKey(t, api, created.ID)
 	assert.True(t, got.Invalid, "revoked key reports invalid")
 	assert.NotNil(t, got.Revoked, "revoked timestamp is populated")
-	assert.True(t, containsKeyID(listKeys(t, api), created.ID), "revoked key still listed")
+	assert.False(t, containsKeyID(listKeys(t, api), created.ID), "revoked key not listed")
 
 	// Server-side: row kept, revoked stamped.
 	pak := srvKey(t, app, created.ID)
 	require.NotNil(t, pak.Revoked)
 	require.Error(t, pak.Validate(), "revoked key is invalid")
 
-	// Delete again -> 404 (already revoked).
-	assert.Equal(t, http.StatusNotFound, api.Delete("/api/v2/tailnet/-/keys/"+created.ID).Code)
+	// Delete again -> 200, as Tailscale answers; the first revoke time stays.
+	assert.Equal(t, http.StatusOK, api.Delete("/api/v2/tailnet/-/keys/"+created.ID).Code)
+	assert.Equal(t, pak.Revoked, srvKey(t, app, created.ID).Revoked)
 
 	// The collector hard-deletes keys revoked before the cutoff.
-	reaped, err := app.state.DestroyRevokedPreAuthKeysBefore(time.Now().Add(time.Minute))
+	reaped, err := app.state.DestroyRevokedCredentialsBefore(time.Now().Add(time.Minute))
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, reaped, 1)
-	assert.False(t, containsKeyID(listKeys(t, api), created.ID), "collector removed the revoked key")
-	assert.Equal(t, http.StatusNotFound, api.Get("/api/v2/tailnet/-/keys/"+created.ID).Code)
+	assert.GreaterOrEqual(t, reaped, int64(1))
+	assert.False(
+		t,
+		containsKeyID(listKeys(t, api), created.ID),
+		"collector removed the revoked key",
+	)
+	assert.Equal(
+		t,
+		http.StatusNotFound,
+		api.Get("/api/v2/tailnet/-/keys/"+created.ID).Code,
+	)
+	assert.Equal(
+		t,
+		http.StatusNotFound,
+		api.Delete("/api/v2/tailnet/-/keys/"+created.ID).Code,
+	)
 }
 
 func TestAPIv2Key_Create_NoTags_NoOwner_400(t *testing.T) {
@@ -313,7 +370,10 @@ func TestAPIv2Key_Create_NoTags_NoOwner_400(t *testing.T) {
 
 	before := keyCount(t, app)
 
-	resp := api.Post("/api/v2/tailnet/-/keys", apiv2.CreateKeyRequest{Capabilities: &apiv2.KeyCapabilities{}})
+	resp := api.Post(
+		"/api/v2/tailnet/-/keys",
+		apiv2.CreateKeyRequest{Capabilities: &apiv2.KeyCapabilities{}},
+	)
 	assert.Equal(t, http.StatusBadRequest, resp.Code)
 	assert.Contains(t, resp.Body.String(), `"message"`)
 

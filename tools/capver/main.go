@@ -15,15 +15,18 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/cenkalti/backoff/v5"
 	"tailscale.com/tailcfg"
 	"tailscale.com/util/cmpver"
 )
 
 const (
-	ghcrTokenURL                = "https://ghcr.io/token?service=ghcr.io&scope=repository:tailscale/tailscale:pull" //nolint:gosec
+	//nolint:gosec
+	ghcrTokenURL                = "https://ghcr.io/token?service=ghcr.io&scope=repository:tailscale/tailscale:pull"
 	ghcrTagsURL                 = "https://ghcr.io/v2/tailscale/tailscale/tags/list?n=10000"
-	rawFileURL                  = "https://github.com/tailscale/tailscale/raw/refs/tags/%s/tailcfg/tailcfg.go"
+	rawFileURL                  = "https://raw.githubusercontent.com/tailscale/tailscale/refs/tags/%s/tailcfg/tailcfg.go"
 	outputFile                  = "../../hscontrol/capver/capver_generated.go"
 	testFile                    = "../../hscontrol/capver/capver_test_data.go"
 	fallbackCapVer              = 90
@@ -35,7 +38,15 @@ const (
 	latest2Count                = 2
 )
 
-var errUnexpectedStatusCode = errors.New("unexpected status code")
+var (
+	errUnexpectedStatusCode = errors.New("unexpected status code")
+	errNotFound             = errors.New("not found")
+)
+
+const fetchTries = 5
+
+// fetchBackOff is a var so tests can retry without sleeping.
+var fetchBackOff = func() backoff.BackOff { return backoff.NewExponentialBackOff() }
 
 // GHCRTokenResponse represents the response from GHCR token endpoint.
 type GHCRTokenResponse struct {
@@ -48,28 +59,58 @@ type GHCRTagsResponse struct {
 	Tags []string `json:"tags"`
 }
 
+// fetch GETs url, retrying 5xx, 429 and network errors. A transient failure
+// must fail the run: skipping it would silently drop a version from the table.
+// A 404 is returned at once as errNotFound.
+func fetch(ctx context.Context, url, bearer string) ([]byte, error) {
+	return backoff.Retry(ctx, func() ([]byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, backoff.Permanent(err)
+		}
+
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+
+		switch {
+		case resp.StatusCode == http.StatusOK:
+			return io.ReadAll(resp.Body)
+		case resp.StatusCode == http.StatusNotFound:
+			return nil, backoff.Permanent(fmt.Errorf("%s: %w", url, errNotFound))
+		case resp.StatusCode == http.StatusTooManyRequests,
+			resp.StatusCode >= http.StatusInternalServerError:
+			return nil, fmt.Errorf(
+				"%s: %w: %d",
+				url,
+				errUnexpectedStatusCode,
+				resp.StatusCode,
+			)
+		default:
+			return nil, backoff.Permanent(
+				fmt.Errorf("%s: %w: %d", url, errUnexpectedStatusCode, resp.StatusCode),
+			)
+		}
+	},
+		backoff.WithBackOff(fetchBackOff()),
+		backoff.WithMaxTries(fetchTries),
+		backoff.WithNotify(func(err error, d time.Duration) {
+			log.Printf("Retrying in %s: %v", d, err)
+		}),
+	)
+}
+
 // getGHCRToken fetches an anonymous token from GHCR for accessing public container images.
 func getGHCRToken(ctx context.Context) (string, error) {
-	client := &http.Client{}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ghcrTokenURL, nil)
-	if err != nil {
-		return "", fmt.Errorf("error creating token request: %w", err)
-	}
-
-	resp, err := client.Do(req)
+	body, err := fetch(ctx, ghcrTokenURL, "")
 	if err != nil {
 		return "", fmt.Errorf("error fetching GHCR token: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%w: %d", errUnexpectedStatusCode, resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("error reading token response: %w", err)
 	}
 
 	var tokenResp GHCRTokenResponse
@@ -89,28 +130,9 @@ func getGHCRTags(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("failed to get GHCR token: %w", err)
 	}
 
-	client := &http.Client{}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ghcrTagsURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("error creating tags request: %w", err)
-	}
-
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := client.Do(req)
+	body, err := fetch(ctx, ghcrTagsURL, token)
 	if err != nil {
 		return nil, fmt.Errorf("error fetching tags: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: %d", errUnexpectedStatusCode, resp.StatusCode)
-	}
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("error reading tags response: %w", err)
 	}
 
 	var tagsResp GHCRTagsResponse
@@ -182,7 +204,9 @@ func getMinorVersionsFromTags(tags []string) map[string]string {
 
 // getCapabilityVersions fetches container tags from GHCR, identifies minor versions,
 // and fetches the capability version for each from the Tailscale source.
-func getCapabilityVersions(ctx context.Context) (map[string]tailcfg.CapabilityVersion, error) {
+func getCapabilityVersions(
+	ctx context.Context,
+) (map[string]tailcfg.CapabilityVersion, error) {
 	// Fetch container tags from GHCR
 	tags, err := getGHCRTags(ctx)
 	if err != nil {
@@ -199,34 +223,16 @@ func getCapabilityVersions(ctx context.Context) (map[string]tailcfg.CapabilityVe
 	re := regexp.MustCompile(`const CurrentCapabilityVersion CapabilityVersion = (\d+)`)
 
 	versions := make(map[string]tailcfg.CapabilityVersion)
-	client := &http.Client{}
 
 	for minorVer, patchVer := range minorVersions {
-		// Fetch the raw Go file for the patch version
-		rawURL := fmt.Sprintf(rawFileURL, patchVer)
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil) //nolint:gosec
-		if err != nil {
-			log.Printf("Warning: failed to create request for %s: %v", patchVer, err)
+		body, err := fetch(ctx, fmt.Sprintf(rawFileURL, patchVer), "")
+		if errors.Is(err, errNotFound) {
+			log.Printf("Warning: skipping %s: %v", patchVer, err)
 			continue
 		}
 
-		resp, err := client.Do(req)
 		if err != nil {
-			log.Printf("Warning: failed to fetch %s: %v", patchVer, err)
-			continue
-		}
-		defer resp.Body.Close()
-
-		if resp.StatusCode != http.StatusOK {
-			log.Printf("Warning: got status %d for %s", resp.StatusCode, patchVer)
-			continue
-		}
-
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			log.Printf("Warning: failed to read response for %s: %v", patchVer, err)
-			continue
+			return nil, fmt.Errorf("fetching tailcfg.go for %s: %w", patchVer, err)
 		}
 
 		// Find the [tailcfg.CurrentCapabilityVersion]
@@ -248,7 +254,9 @@ func sortedMinorVersions(versions map[string]tailcfg.CapabilityVersion) []string
 	return slices.SortedFunc(maps.Keys(versions), cmpver.Compare)
 }
 
-func calculateMinSupportedCapabilityVersion(versions map[string]tailcfg.CapabilityVersion) tailcfg.CapabilityVersion {
+func calculateMinSupportedCapabilityVersion(
+	versions map[string]tailcfg.CapabilityVersion,
+) tailcfg.CapabilityVersion {
 	// Since we now store minor versions directly, just sort and take the oldest of the latest N
 	minorVersions := sortedMinorVersions(versions)
 
@@ -266,7 +274,9 @@ func calculateMinSupportedCapabilityVersion(versions map[string]tailcfg.Capabili
 
 // firstTailscaleVerPerCapVer inverts versions into a map from each capability
 // version to the first (lowest-sorted) Tailscale minor version reporting it.
-func firstTailscaleVerPerCapVer(versions map[string]tailcfg.CapabilityVersion) map[tailcfg.CapabilityVersion]string {
+func firstTailscaleVerPerCapVer(
+	versions map[string]tailcfg.CapabilityVersion,
+) map[tailcfg.CapabilityVersion]string {
 	sortedVersions := sortedMinorVersions(versions)
 
 	capVerToTailscaleVer := make(map[tailcfg.CapabilityVersion]string)
@@ -281,7 +291,10 @@ func firstTailscaleVerPerCapVer(versions map[string]tailcfg.CapabilityVersion) m
 	return capVerToTailscaleVer
 }
 
-func writeCapabilityVersionsToFile(versions map[string]tailcfg.CapabilityVersion, minSupportedCapVer tailcfg.CapabilityVersion) error {
+func writeCapabilityVersionsToFile(
+	versions map[string]tailcfg.CapabilityVersion,
+	minSupportedCapVer tailcfg.CapabilityVersion,
+) error {
 	// Generate the Go code as a string
 	var content strings.Builder
 	content.WriteString("package capver\n\n")
@@ -298,8 +311,12 @@ func writeCapabilityVersionsToFile(versions map[string]tailcfg.CapabilityVersion
 
 	content.WriteString("}\n")
 
-	content.WriteString("\n\n")
-	content.WriteString("var capVerToTailscaleVer = map[tailcfg.CapabilityVersion]string{\n")
+	content.WriteString(
+		"\n\n",
+	)
+	content.WriteString(
+		"var capVerToTailscaleVer = map[tailcfg.CapabilityVersion]string{\n",
+	)
 
 	capVerToTailscaleVer := firstTailscaleVerPerCapVer(versions)
 
@@ -312,13 +329,27 @@ func writeCapabilityVersionsToFile(versions map[string]tailcfg.CapabilityVersion
 	content.WriteString("}\n\n")
 
 	// Add the [capver.SupportedMajorMinorVersions] constant
-	content.WriteString("// SupportedMajorMinorVersions is the number of major.minor Tailscale versions supported.\n")
-	fmt.Fprintf(&content, "const SupportedMajorMinorVersions = %d\n\n", supportedMajorMinorVersions)
+	content.WriteString(
+		"// SupportedMajorMinorVersions is the number of major.minor Tailscale versions supported.\n",
+	)
+	fmt.Fprintf(
+		&content,
+		"const SupportedMajorMinorVersions = %d\n\n",
+		supportedMajorMinorVersions,
+	)
 
 	// Add the [capver.MinSupportedCapabilityVersion] constant
-	content.WriteString("// MinSupportedCapabilityVersion represents the minimum capability version\n")
-	content.WriteString("// supported by this Headscale instance (latest 10 minor versions)\n")
-	fmt.Fprintf(&content, "const MinSupportedCapabilityVersion tailcfg.CapabilityVersion = %d\n", minSupportedCapVer)
+	content.WriteString(
+		"// MinSupportedCapabilityVersion represents the minimum capability version\n",
+	)
+	content.WriteString(
+		"// supported by this Headscale instance (latest 10 minor versions)\n",
+	)
+	fmt.Fprintf(
+		&content,
+		"const MinSupportedCapabilityVersion tailcfg.CapabilityVersion = %d\n",
+		minSupportedCapVer,
+	)
 
 	// Format the generated code
 	formatted, err := format.Source([]byte(content.String()))
@@ -335,7 +366,10 @@ func writeCapabilityVersionsToFile(versions map[string]tailcfg.CapabilityVersion
 	return nil
 }
 
-func writeTestDataFile(versions map[string]tailcfg.CapabilityVersion, minSupportedCapVer tailcfg.CapabilityVersion) error {
+func writeTestDataFile(
+	versions map[string]tailcfg.CapabilityVersion,
+	minSupportedCapVer tailcfg.CapabilityVersion,
+) error {
 	// Sort minor versions
 	minorVersions := sortedMinorVersions(versions)
 
@@ -432,9 +466,15 @@ func writeTestDataFile(versions map[string]tailcfg.CapabilityVersion, minSupport
 	}
 
 	// Edge cases
-	content.WriteString("\t{9001, \"\"}, // Test case for a version higher than any in the map\n")
-	content.WriteString("\t{60, \"\"},   // Test case for a version lower than any in the map\n")
-	content.WriteString("}\n")
+	content.WriteString(
+		"\t{9001, \"\"}, // Test case for a version higher than any in the map\n",
+	)
+	content.WriteString(
+		"\t{60, \"\"},   // Test case for a version lower than any in the map\n",
+	)
+	content.WriteString(
+		"}\n",
+	)
 
 	// Format the generated code
 	formatted, err := format.Source([]byte(content.String()))

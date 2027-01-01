@@ -1,3 +1,5 @@
+// TODO(0.33): remove with /api/v1.
+
 package hscontrol
 
 import (
@@ -44,7 +46,12 @@ func TestAPIV1ApiKeyCreate(t *testing.T) {
 		// success and that a secret is returned.
 		humaApp := createTestApp(t)
 
-		hum := callHandler(newHumaTestHandler(humaApp), http.MethodPost, "/api/v1/apikey", []byte(`{}`))
+		hum := callHandler(
+			newHumaTestHandler(humaApp),
+			http.MethodPost,
+			"/api/v1/apikey",
+			[]byte(`{}`),
+		)
 
 		assert.Equal(t, http.StatusOK, hum.status)
 
@@ -53,6 +60,60 @@ func TestAPIV1ApiKeyCreate(t *testing.T) {
 		}
 		require.NoError(t, json.Unmarshal(hum.body, &humBody))
 		assert.NotEmpty(t, humBody.APIKey)
+	})
+
+	t.Run("expiration stored and reported as sent", func(t *testing.T) {
+		future := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+
+		for _, tc := range []struct {
+			name string
+			body string
+			want any
+		}{
+			{
+				"omitted",
+				`{}`,
+				nil,
+			},
+			{
+				"null",
+				`{"expiration":null}`,
+				nil,
+			},
+			{
+				"future",
+				`{"expiration":"` + future.Format(time.RFC3339) + `"}`,
+				future.Format(time.RFC3339),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := newAPIV1Harness(t)
+
+				res := h.callHuma(http.MethodPost, "/api/v1/apikey", []byte(tc.body))
+				require.Equal(t, http.StatusOK, res.status)
+
+				var created struct {
+					APIKey string `json:"apiKey"`
+				}
+				require.NoError(t, json.Unmarshal(res.body, &created))
+
+				// The zero time is already past, so an omitted expiration must
+				// stay NULL for the key to be usable.
+				valid, err := h.app.state.ValidateAPIKey(created.APIKey)
+				require.NoError(t, err)
+				assert.True(t, valid)
+
+				res = h.callHuma(http.MethodGet, "/api/v1/apikey", nil)
+				require.Equal(t, http.StatusOK, res.status)
+
+				var listed struct {
+					APIKeys []map[string]any `json:"apiKeys"`
+				}
+				require.NoError(t, json.Unmarshal(res.body, &listed))
+				require.Len(t, listed.APIKeys, 1)
+				assert.Equal(t, tc.want, listed.APIKeys[0]["expiration"])
+			})
+		}
 	})
 }
 
@@ -97,7 +158,7 @@ func TestAPIV1ApiKeyList(t *testing.T) {
 
 	t.Run("zero expiration emitted as zero instant parity", func(t *testing.T) {
 		h := newAPIV1Harness(t)
-		// Non-nil zero expiration (as gRPC CreateApiKey does for a missing one)
+		// Older releases stored the zero time for an omitted expiration; it
 		// must render as the zero instant, not null.
 		var zero time.Time
 
@@ -119,15 +180,23 @@ func TestAPIV1ApiKeyExpire(t *testing.T) {
 	t.Run("by id parity", func(t *testing.T) {
 		h := newAPIV1Harness(t)
 		id, _ := seedAPIKey(t, h.app)
-		h.assertParity(t, http.MethodPost, "/api/v1/apikey/expire",
-			[]byte(`{"id":"`+strconv.FormatUint(id, 10)+`"}`))
+		h.assertParity(
+			t,
+			http.MethodPost,
+			"/api/v1/apikey/expire",
+			[]byte(`{"id":"`+strconv.FormatUint(id, 10)+`"}`),
+		)
 	})
 
 	t.Run("by prefix parity", func(t *testing.T) {
 		h := newAPIV1Harness(t)
 		_, prefix := seedAPIKey(t, h.app)
-		h.assertParity(t, http.MethodPost, "/api/v1/apikey/expire",
-			[]byte(`{"prefix":"`+prefix+`"}`))
+		h.assertParity(
+			t,
+			http.MethodPost,
+			"/api/v1/apikey/expire",
+			[]byte(`{"prefix":"`+prefix+`"}`),
+		)
 	})
 
 	t.Run("neither id nor prefix parity", func(t *testing.T) {
@@ -138,14 +207,23 @@ func TestAPIV1ApiKeyExpire(t *testing.T) {
 
 	t.Run("both id and prefix parity", func(t *testing.T) {
 		h := newAPIV1Harness(t)
-		res := h.assertParity(t, http.MethodPost, "/api/v1/apikey/expire",
-			[]byte(`{"id":"1","prefix":"abc"}`))
+		res := h.assertParity(
+			t,
+			http.MethodPost,
+			"/api/v1/apikey/expire",
+			[]byte(`{"id":"1","prefix":"abc"}`),
+		)
 		assertStatus(t, res, http.StatusBadRequest)
 	})
 
 	t.Run("not found by id parity", func(t *testing.T) {
 		h := newAPIV1Harness(t)
-		res := h.assertParity(t, http.MethodPost, "/api/v1/apikey/expire", []byte(`{"id":"999"}`))
+		res := h.assertParity(
+			t,
+			http.MethodPost,
+			"/api/v1/apikey/expire",
+			[]byte(`{"id":"999"}`),
+		)
 		assertStatus(t, res, http.StatusNotFound)
 	})
 
@@ -153,8 +231,11 @@ func TestAPIV1ApiKeyExpire(t *testing.T) {
 		h := newAPIV1Harness(t)
 		id, _ := seedAPIKey(t, h.app)
 
-		res := h.callHuma(http.MethodPost, "/api/v1/apikey/expire",
-			[]byte(`{"id":"`+strconv.FormatUint(id, 10)+`"}`))
+		res := h.callHuma(
+			http.MethodPost,
+			"/api/v1/apikey/expire",
+			[]byte(`{"id":"`+strconv.FormatUint(id, 10)+`"}`),
+		)
 		require.Equal(t, http.StatusOK, res.status)
 
 		listRes := h.callHuma(http.MethodGet, "/api/v1/apikey", nil)
@@ -187,8 +268,12 @@ func TestAPIV1ApiKeyDelete(t *testing.T) {
 	t.Run("path prefix with id query is both -> 400 parity", func(t *testing.T) {
 		h := newAPIV1Harness(t)
 		id, prefix := seedAPIKey(t, h.app)
-		res := h.assertParity(t, http.MethodDelete,
-			"/api/v1/apikey/"+prefix+"?id="+strconv.FormatUint(id, 10), nil)
+		res := h.assertParity(
+			t,
+			http.MethodDelete,
+			"/api/v1/apikey/"+prefix+"?id="+strconv.FormatUint(id, 10),
+			nil,
+		)
 		assertStatus(t, res, http.StatusBadRequest)
 	})
 
@@ -206,7 +291,12 @@ func TestAPIV1ApiKeyDelete(t *testing.T) {
 
 	t.Run("invalid id parity", func(t *testing.T) {
 		h := newAPIV1Harness(t)
-		res := h.assertParity(t, http.MethodDelete, "/api/v1/apikey/abc?id=notanumber", nil)
+		res := h.assertParity(
+			t,
+			http.MethodDelete,
+			"/api/v1/apikey/abc?id=notanumber",
+			nil,
+		)
 		assertStatus(t, res, http.StatusBadRequest)
 	})
 }

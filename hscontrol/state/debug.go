@@ -137,8 +137,13 @@ func (s *State) DebugDERPMap() string {
 		fmt.Fprintf(&sb, "  - Nodes: %d\n", len(region.Nodes))
 
 		for _, node := range region.Nodes {
-			fmt.Fprintf(&sb, "    - %s (%s:%d)\n",
-				node.Name, node.HostName, node.DERPPort)
+			fmt.Fprintf(
+				&sb,
+				"    - %s (%s:%d)\n",
+				node.Name,
+				node.HostName,
+				node.DERPPort,
+			)
 
 			if node.STUNPort != 0 {
 				fmt.Fprintf(&sb, "      STUN: %d\n", node.STUNPort)
@@ -168,8 +173,12 @@ func (s *State) DebugSSHPolicies() map[string]*tailcfg.SSHPolicy {
 			continue
 		}
 
-		key := fmt.Sprintf("id:%d hostname:%s givenname:%s",
-			node.ID(), node.Hostname(), node.GivenName())
+		key := fmt.Sprintf(
+			"id:%d hostname:%s givenname:%s",
+			node.ID(),
+			node.Hostname(),
+			node.GivenName(),
+		)
 		sshPolicies[key] = pol
 	}
 
@@ -180,19 +189,12 @@ func (s *State) DebugSSHPolicies() map[string]*tailcfg.SSHPolicy {
 func (s *State) DebugRegistrationCache() map[string]any {
 	return map[string]any{
 		"type":        "expirable-lru",
-		"expiration":  registerCacheExpiration.String(),
-		"max_entries": defaultRegisterCacheMaxEntries,
+		"expiration":  s.authCacheExpiration.String(),
+		"max_entries": s.authCacheMaxEntries,
+		"ssh_reserve": authCacheSSHReserve,
 		"current_len": s.authCache.Len(),
 		"status":      "active",
 	}
-}
-
-// DebugConfig returns debug information about the current configuration.
-func (s *State) DebugConfig() *types.Config {
-	// The DNS section is swapped at runtime by the extra-records watcher and
-	// the SIGHUP reload, so hand out a copy taken under the lock rather than
-	// letting the serialiser walk the live one.
-	return s.cfg.DebugClone()
 }
 
 // DebugPolicy returns the current policy data as a string.
@@ -312,11 +314,11 @@ func (s *State) DebugOverviewJSON() DebugOverviewInfo {
 				info.Nodes.Online++
 			}
 
-			if node.Expiry().Valid() && node.Expiry().Get().Before(now) {
+			if node.IsExpiredAt(now) {
 				info.Nodes.Expired++
 			}
 
-			if node.AuthKey().Valid() && node.AuthKey().Ephemeral() {
+			if node.IsEphemeral() {
 				info.Nodes.Ephemeral++
 			}
 		}

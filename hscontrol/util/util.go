@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"strconv"
 	"strings"
@@ -41,7 +42,12 @@ func ParseLoginURLFromCLILogin(output string) (*url.URL, error) {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
 			if urlStr != "" {
-				return nil, fmt.Errorf("%w: %s and %s", ErrMultipleURLsFound, urlStr, line)
+				return nil, fmt.Errorf(
+					"%w: %s and %s",
+					ErrMultipleURLsFound,
+					urlStr,
+					line,
+				)
 			}
 
 			urlStr = line
@@ -112,7 +118,9 @@ func ParseTraceroute(output string) (Traceroute, error) {
 	}
 
 	// Parse the header line - handle both 'traceroute' and 'tracert' (Windows)
-	headerRegex := regexp.MustCompile(`(?i)(?:traceroute|tracing route) to ([^ ]+) (?:\[([^\]]+)\]|\(([^)]+)\))`)
+	headerRegex := regexp.MustCompile(
+		`(?i)(?:traceroute|tracing route) to ([^ ]+) (?:\[([^\]]+)\]|\(([^)]+)\))`,
+	)
 
 	headerMatches := headerRegex.FindStringSubmatch(lines[0])
 	if len(headerMatches) < 2 {
@@ -181,7 +189,11 @@ func ParseTraceroute(output string) (Traceroute, error) {
 			firstSpace := strings.Index(remainder, " ")
 			if firstSpace > 0 {
 				firstPart := remainder[:firstSpace]
-				if _, err := strconv.ParseFloat(strings.TrimPrefix(firstPart, "<"), 64); err == nil { //nolint:noinlineerr
+				//nolint:noinlineerr
+				if _, err := strconv.ParseFloat(
+					strings.TrimPrefix(firstPart, "<"),
+					64,
+				); err == nil {
 					latencyFirst = true
 				}
 			}
@@ -279,9 +291,46 @@ func IsCI() bool {
 // it's purely for observability and correlating log entries during the registration process.
 func GenerateRegistrationKey() (string, error) {
 	const (
-		registerKeyPrefix = "hskey-reg-" //nolint:gosec // This is a vanity key for logging, not a credential
+		//nolint:gosec // This is a vanity key for logging, not a credential
+		registerKeyPrefix = "hskey-reg-"
 		registerKeyLength = 64
 	)
 
 	return registerKeyPrefix + rands.HexString(registerKeyLength), nil
+}
+
+// WalkErrTree calls fn on err and every error below it, wrapped and joined
+// ones included. It follows each error's own Unwrap: errors.As would jump
+// past the head and miss a join inside a single-Unwrap chain.
+func WalkErrTree(err error, fn func(error)) {
+	if err == nil {
+		return
+	}
+
+	fn(err)
+
+	switch x := err.(type) { //nolint:errorlint // walks the tree itself
+	case interface{ Unwrap() error }:
+		WalkErrTree(x.Unwrap(), fn)
+	case interface{ Unwrap() []error }:
+		for _, e := range x.Unwrap() {
+			WalkErrTree(e, fn)
+		}
+	}
+}
+
+// ScalarText is a number or bool as text.
+func ScalarText(v reflect.Value) (string, bool) {
+	switch {
+	case v.Kind() == reflect.Bool:
+		return strconv.FormatBool(v.Bool()), true
+	case v.CanInt():
+		return strconv.FormatInt(v.Int(), 10), true
+	case v.CanUint():
+		return strconv.FormatUint(v.Uint(), 10), true
+	case v.CanFloat():
+		return strconv.FormatFloat(v.Float(), 'f', -1, 64), true
+	}
+
+	return "", false
 }

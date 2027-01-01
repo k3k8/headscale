@@ -50,15 +50,15 @@ type result struct {
 }
 
 // allAreas is the running order. Regeneration comes last because it consumes
-// what everything before it settled: the toolchain from the lock, the module
-// versions, and the generator pin from the Makefile.
+// what everything before it settled: the toolchain from the lock and the module
+// versions, the generators' own among them.
 func allAreas() []area {
 	areas := []area{
 		{
 			Name:    "flake",
 			Apply:   applyFlake,
 			Gate:    gateFlake,
-			Message: func(c change) string { return "flake.lock: update " + c.Summary },
+			Message: func(c change) string { return "tack: update " + c.Summary },
 		},
 	}
 
@@ -82,11 +82,12 @@ func allAreas() []area {
 		},
 	)
 	areas = append(areas, imageAreas()...)
+	areas = append(areas, androidAreas()...)
 	areas = append(areas, actionAreas()...)
 
 	areas = append(areas, area{
 		Name:    "generate",
-		Needs:   []string{"gomod", "tools:oapi-codegen"},
+		Needs:   []string{"gomod"},
 		Apply:   applyGenerate,
 		Gate:    gateGenerate,
 		Message: func(change) string { return "all: regenerate generated files" },
@@ -104,7 +105,12 @@ func allAreas() []area {
 // runAreas applies each area in order, committing the ones that hold and
 // rewinding the ones that do not. A dropped area leaves no residue because the
 // rewind is a hard reset to a commit that is known good.
-func runAreas(ctx context.Context, r *repo, areas []area, want func(string) bool) ([]result, error) {
+func runAreas(
+	ctx context.Context,
+	r *repo,
+	areas []area,
+	want func(string) bool,
+) ([]result, error) {
 	states := make(map[string]state, len(areas))
 	results := make([]result, 0, len(areas))
 
@@ -121,7 +127,13 @@ func runAreas(ctx context.Context, r *repo, areas []area, want func(string) bool
 		}
 
 		if blocker, ok := blockedBy(a, states); ok {
-			record(result{Area: a.Name, State: stateSkipped, Reason: "depends on dropped " + blocker})
+			record(
+				result{
+					Area:   a.Name,
+					State:  stateSkipped,
+					Reason: "depends on dropped " + blocker,
+				},
+			)
 
 			continue
 		}

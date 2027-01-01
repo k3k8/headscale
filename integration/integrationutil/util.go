@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"time"
 
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/juanfont/headscale/integration/dockertestutil"
@@ -194,9 +195,12 @@ func CreateCertificate(hostname string) (caCertPEM, certPEM, keyPEM []byte, err 
 		NotBefore:    time.Now(),
 		NotAfter:     time.Now().Add(60 * time.Minute),
 		SubjectKeyId: []byte{1, 2, 3, 4, 6},
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		DNSNames:     []string{hostname},
+		ExtKeyUsage: []x509.ExtKeyUsage{
+			x509.ExtKeyUsageClientAuth,
+			x509.ExtKeyUsageServerAuth,
+		},
+		KeyUsage: x509.KeyUsageDigitalSignature,
+		DNSNames: []string{hostname},
 	}
 
 	certPrivKey, err := rsa.GenerateKey(rand.Reader, 4096)
@@ -236,14 +240,17 @@ func CreateCertificate(hostname string) (caCertPEM, certPEM, keyPEM []byte, err 
 	return caPEM.Bytes(), serverCertPEM.Bytes(), certPrivKeyPEM.Bytes(), nil
 }
 
-func BuildExpectedOnlineMap(all map[types.NodeID][]tailcfg.MapResponse) map[types.NodeID]map[types.NodeID]bool {
+func BuildExpectedOnlineMap(
+	all map[types.NodeID][]tailcfg.MapResponse,
+) map[types.NodeID]map[types.NodeID]bool {
 	res := make(map[types.NodeID]map[types.NodeID]bool)
 	for nid, mrs := range all {
 		res[nid] = make(map[types.NodeID]bool)
 
 		set := func(id tailcfg.NodeID, online *bool) {
 			if online != nil {
-				res[nid][types.NodeID(id)] = *online //nolint:gosec // safe conversion for peer ID
+				//nolint:gosec // safe conversion for peer ID
+				res[nid][types.NodeID(id)] = *online
 			}
 		}
 
@@ -263,4 +270,30 @@ func BuildExpectedOnlineMap(all map[types.NodeID][]tailcfg.MapResponse) map[type
 	}
 
 	return res
+}
+
+// OwnerUser is the user of an owner in the v0 API: a node's, an auth key's.
+// It is the zero user when tags own it.
+func OwnerUser(o clientv0.UserOrTags) clientv0.OwnerUser {
+	owner, err := o.Get()
+	if err != nil {
+		return clientv0.OwnerUser{}
+	}
+
+	u, err := owner.User.Get()
+	if err != nil {
+		return clientv0.OwnerUser{}
+	}
+
+	return u
+}
+
+// OwnerTags are the tags of an owner in the v0 API; none when a user owns it.
+func OwnerTags(o clientv0.UserOrTags) []string {
+	owner, err := o.Get()
+	if err != nil {
+		return nil
+	}
+
+	return owner.Tags
 }

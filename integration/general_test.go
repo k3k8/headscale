@@ -10,7 +10,8 @@ import (
 	"testing"
 	"time"
 
-	clientv1 "github.com/juanfont/headscale/gen/client/v1"
+	clientv0 "github.com/juanfont/headscale/gen/client/headscale/v0"
+	policyv2 "github.com/juanfont/headscale/hscontrol/policy/v2"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/integration/hsic"
 	"github.com/juanfont/headscale/integration/integrationutil"
@@ -21,7 +22,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"tailscale.com/client/tailscale/apitype"
+	"tailscale.com/tailcfg"
 	"tailscale.com/types/key"
+	"tailscale.com/util/cmpver"
 	"tailscale.com/util/dnsname"
 )
 
@@ -231,7 +234,7 @@ func TestEphemeral2006DeletedTooQuickly(t *testing.T) {
 	headscale, err := scenario.Headscale(
 		hsic.WithTestName("ephemeral2006"),
 		hsic.WithConfigEnv(map[string]string{
-			"HEADSCALE_EPHEMERAL_NODE_INACTIVITY_TIMEOUT": "1m6s",
+			"HEADSCALE_NODE_EPHEMERAL_INACTIVITY_TIMEOUT": "1m6s",
 		}),
 	)
 	requireNoErrHeadscaleEnv(t, err)
@@ -364,6 +367,56 @@ func TestPingAllByHostname(t *testing.T) {
 	assertPingAll(t, allClients, allHostnames)
 }
 
+// TestCurlMixedCapVer moves TCP between every pair of versions in
+// [MustTestVersions]. A client picks per-peer features, such as the hybrid
+// WireGuard handshake, from the peer's capability version; a peer that is
+// handed the wrong one never completes a session.
+// Curl, not tailscale ping: disco pings succeed without a WireGuard session.
+func TestCurlMixedCapVer(t *testing.T) {
+	IntegrationSkip(t)
+
+	spec := ScenarioSpec{
+		NodesPerUser: len(MustTestVersions),
+		Users:        []string{"user1"},
+	}
+
+	scenario, err := NewScenario(spec)
+	require.NoError(t, err)
+
+	defer scenario.ShutdownAssertNoPanics(t)
+
+	err = scenario.CreateHeadscaleEnv(
+		[]tsic.Option{
+			// Released images ship without curl.
+			tsic.WithPackages("curl"),
+			tsic.WithWebserver(80),
+		},
+		hsic.WithTestName("curlmixedcapver"),
+	)
+	requireNoErrHeadscaleEnv(t, err)
+
+	allClients, err := scenario.ListTailscaleClients()
+	requireNoErrListClients(t, err)
+
+	err = scenario.WaitForTailscaleSync()
+	requireNoErrSync(t, err)
+
+	for _, client := range allClients {
+		for _, peer := range allClients {
+			if client == peer {
+				continue
+			}
+
+			url := fmt.Sprintf("http://%s/etc/hostname", peer.MustIPv4())
+			msg := fmt.Sprintf("%s (%s) -> %s (%s)", client.Hostname(), client.Version(), peer.Hostname(), peer.Version())
+
+			assert.EventuallyWithT(t, func(c *assert.CollectT) {
+				assertCurlSuccessWithCollect(c, client, url, msg)
+			}, integrationutil.ScaledTimeout(30*time.Second), time.Second, msg)
+		}
+	}
+}
+
 // If subtests are parallel, then they will start before setup is run.
 // This might mean we approach setup slightly wrong, but for now, ignore
 // the linter
@@ -386,8 +439,19 @@ func TestTaildrop(t *testing.T) {
 	require.NoError(t, err)
 	defer scenario.ShutdownAssertNoPanics(t)
 
-	err = scenario.CreateHeadscaleEnv([]tsic.Option{},
+	// Every node may reach every other, as with no policy; a key for tags
+	// needs tags the policy names.
+	err = scenario.CreateHeadscaleEnv(
+		[]tsic.Option{},
 		hsic.WithTestName("taildrop"),
+		hsic.WithACLPolicy(&policyv2.Policy{
+			ACLs: []policyv2.ACL{{
+				Action:       "accept",
+				Sources:      []policyv2.Alias{wildcard()},
+				Destinations: []policyv2.AliasWithPorts{aliasWithPorts(wildcard(), tailcfg.PortRangeAny)},
+			}},
+			TagOwners: policyv2.TagOwners{policyv2.Tag("tag:server"): policyv2.Owners{usernameOwner("user1@")}},
+		}),
 	)
 	requireNoErrHeadscaleEnv(t, err)
 
@@ -472,9 +536,15 @@ func TestTaildrop(t *testing.T) {
 
 	// Expected: len(MustTestVersions) for user1 + len(MustTestVersions) for user2 + 1 tagged
 	expectedClientCount := len(MustTestVersions)*2 + 1
-	require.Len(t, allClients, expectedClientCount,
+	require.Len(
+		t,
+		allClients,
+		expectedClientCount,
 		"should have %d clients: %d user1 + %d user2 + 1 tagged",
-		expectedClientCount, len(MustTestVersions), len(MustTestVersions))
+		expectedClientCount,
+		len(MustTestVersions),
+		len(MustTestVersions),
+	)
 
 	err = scenario.WaitForTailscaleSync()
 	requireNoErrSync(t, err)
@@ -483,26 +553,9 @@ func TestTaildrop(t *testing.T) {
 	_, err = scenario.ListTailscaleClientsFQDNs()
 	requireNoErrListFQDN(t, err)
 
-	// Install curl on all clients
-	for _, client := range allClients {
-		if !strings.Contains(client.Hostname(), "head") {
-			command := []string{"apk", "add", "curl"}
-			_, _, err := client.Execute(command)
-			if err != nil {
-				t.Fatalf("failed to install curl on %s, err: %s", client.Hostname(), err)
-			}
-		}
-	}
-
-	// Helper to get FileTargets for a client.
+	// Use the client's LocalAPI transport so the test needs no package mirror.
 	getFileTargets := func(client TailscaleClient) ([]apitype.FileTarget, error) {
-		curlCommand := []string{
-			"curl",
-			"--unix-socket",
-			"/var/run/tailscale/tailscaled.sock",
-			"http://local-tailscaled.sock/localapi/v0/file-targets",
-		}
-		result, _, err := client.Execute(curlCommand)
+		result, _, err := client.Execute([]string{"tailscale", "debug", "localapi", "file-targets"})
 		if err != nil {
 			return nil, err
 		}
@@ -537,19 +590,34 @@ func TestTaildrop(t *testing.T) {
 					if peer.Hostname() == client.Hostname() {
 						continue
 					}
-					assert.True(ct, isInFileTargets(fts, peer.Hostname()),
-						"user1 client %s should see user1 peer %s in FileTargets", client.Hostname(), peer.Hostname())
+					assert.True(
+						ct,
+						isInFileTargets(fts, peer.Hostname()),
+						"user1 client %s should see user1 peer %s in FileTargets",
+						client.Hostname(),
+						peer.Hostname(),
+					)
 				}
 
 				// Should NOT see user2 clients
 				for _, peer := range user2Clients {
-					assert.False(ct, isInFileTargets(fts, peer.Hostname()),
-						"user1 client %s should NOT see user2 peer %s in FileTargets", client.Hostname(), peer.Hostname())
+					assert.False(
+						ct,
+						isInFileTargets(fts, peer.Hostname()),
+						"user1 client %s should NOT see user2 peer %s in FileTargets",
+						client.Hostname(),
+						peer.Hostname(),
+					)
 				}
 
 				// Should NOT see tagged client
-				assert.False(ct, isInFileTargets(fts, taggedClient.Hostname()),
-					"user1 client %s should NOT see tagged client %s in FileTargets", client.Hostname(), taggedClient.Hostname())
+				assert.False(
+					ct,
+					isInFileTargets(fts, taggedClient.Hostname()),
+					"user1 client %s should NOT see tagged client %s in FileTargets",
+					client.Hostname(),
+					taggedClient.Hostname(),
+				)
 			}, integrationutil.ScaledTimeout(10*time.Second), 1*time.Second)
 		}
 	})
@@ -566,19 +634,34 @@ func TestTaildrop(t *testing.T) {
 					if peer.Hostname() == client.Hostname() {
 						continue
 					}
-					assert.True(ct, isInFileTargets(fts, peer.Hostname()),
-						"user2 client %s should see user2 peer %s in FileTargets", client.Hostname(), peer.Hostname())
+					assert.True(
+						ct,
+						isInFileTargets(fts, peer.Hostname()),
+						"user2 client %s should see user2 peer %s in FileTargets",
+						client.Hostname(),
+						peer.Hostname(),
+					)
 				}
 
 				// Should NOT see user1 clients
 				for _, peer := range user1Clients {
-					assert.False(ct, isInFileTargets(fts, peer.Hostname()),
-						"user2 client %s should NOT see user1 peer %s in FileTargets", client.Hostname(), peer.Hostname())
+					assert.False(
+						ct,
+						isInFileTargets(fts, peer.Hostname()),
+						"user2 client %s should NOT see user1 peer %s in FileTargets",
+						client.Hostname(),
+						peer.Hostname(),
+					)
 				}
 
 				// Should NOT see tagged client
-				assert.False(ct, isInFileTargets(fts, taggedClient.Hostname()),
-					"user2 client %s should NOT see tagged client %s in FileTargets", client.Hostname(), taggedClient.Hostname())
+				assert.False(
+					ct,
+					isInFileTargets(fts, taggedClient.Hostname()),
+					"user2 client %s should NOT see tagged client %s in FileTargets",
+					client.Hostname(),
+					taggedClient.Hostname(),
+				)
 			}, integrationutil.ScaledTimeout(10*time.Second), 1*time.Second)
 		}
 	})
@@ -767,8 +850,8 @@ func TestUpdateHostnameFromClient(t *testing.T) {
 	// Pre-rewrite these were rejected by ApplyHostnameFromHostInfo with
 	// "invalid characters" and the node was stuck on an invalid-<rand>
 	// GivenName with the HostName update dropped. The assertions below
-	// verify both raw preservation ([clientv1.Node.Name]) and SaaS-matching sanitisation
-	// ([clientv1.Node.GivenName]) for each awkward input.
+	// verify both raw preservation ([clientv0.Node.Name]) and SaaS-matching sanitisation
+	// ([clientv0.Node.GivenName]) for each awkward input.
 	hostnames := map[string]string{
 		"1": "Joe's Mac mini",
 		"2": "Test@Host",
@@ -814,13 +897,13 @@ func TestUpdateHostnameFromClient(t *testing.T) {
 
 	// Wait for nodestore batch processing to complete
 	// [state.NodeStore] batching timeout is 500ms, so we wait up to 1 second
-	var nodes []*clientv1.Node
+	var nodes []*clientv0.Node
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		err := executeAndUnmarshal(
 			headscale,
 			[]string{
 				"headscale",
-				"node",
+				"nodes",
 				"list",
 				"--output",
 				"json",
@@ -832,11 +915,15 @@ func TestUpdateHostnameFromClient(t *testing.T) {
 
 		for _, node := range nodes {
 			hostname := hostnames[node.Id]
-			assert.Equal(ct, hostname, node.Name, "Node name should match hostname")
+			assert.Equal(ct, hostname, node.Hostname, "Node name should match hostname")
 
 			// GivenName is sanitised via [dnsname.SanitizeHostname] (SaaS algorithm).
-			assert.Equal(ct, dnsname.SanitizeHostname(hostname), node.GivenName,
-				"Given name should match SaaS hostname-sanitisation rules")
+			assert.Equal(
+				ct,
+				dnsname.SanitizeHostname(hostname),
+				node.Name,
+				"Given name should match SaaS hostname-sanitisation rules",
+			)
 		}
 	}, integrationutil.ScaledTimeout(20*time.Second), 1*time.Second)
 
@@ -846,12 +933,13 @@ func TestUpdateHostnameFromClient(t *testing.T) {
 		_, err = headscale.Execute(
 			[]string{
 				"headscale",
-				"node",
-				"rename",
-				givenName,
-				"--identifier",
+				"nodes",
+				"set",
 				node.Id,
-			})
+				"--name",
+				givenName,
+			},
+		)
 		require.NoError(t, err)
 	}
 
@@ -872,25 +960,49 @@ func TestUpdateHostnameFromClient(t *testing.T) {
 			// Check self node
 			selfID := string(status.Self.ID)
 			expectedDNS := expectedDNSNames[selfID]
-			assert.Equal(ct, expectedDNS, status.Self.DNSName,
-				"Self DNSName should be renamed for client %s (ID: %s)", client.Hostname(), selfID)
+			assert.Equal(
+				ct,
+				expectedDNS,
+				status.Self.DNSName,
+				"Self DNSName should be renamed for client %s (ID: %s)",
+				client.Hostname(),
+				selfID,
+			)
 
 			// HostName should remain as the original client-reported hostname
 			originalHostname := hostnames[selfID]
-			assert.Equal(ct, originalHostname, status.Self.HostName,
-				"Self HostName should remain unchanged for client %s (ID: %s)", client.Hostname(), selfID)
+			assert.Equal(
+				ct,
+				originalHostname,
+				status.Self.HostName,
+				"Self HostName should remain unchanged for client %s (ID: %s)",
+				client.Hostname(),
+				selfID,
+			)
 
 			// Check peers
 			for _, peer := range status.Peer {
 				peerID := string(peer.ID)
 				if expectedDNS, ok := expectedDNSNames[peerID]; ok {
-					assert.Equal(ct, expectedDNS, peer.DNSName,
-						"Peer DNSName should be renamed for peer ID %s as seen by client %s", peerID, client.Hostname())
+					assert.Equal(
+						ct,
+						expectedDNS,
+						peer.DNSName,
+						"Peer DNSName should be renamed for peer ID %s as seen by client %s",
+						peerID,
+						client.Hostname(),
+					)
 
 					// HostName should remain as the original client-reported hostname
 					originalHostname := hostnames[peerID]
-					assert.Equal(ct, originalHostname, peer.HostName,
-						"Peer HostName should remain unchanged for peer ID %s as seen by client %s", peerID, client.Hostname())
+					assert.Equal(
+						ct,
+						originalHostname,
+						peer.HostName,
+						"Peer HostName should remain unchanged for peer ID %s as seen by client %s",
+						peerID,
+						client.Hostname(),
+					)
 				}
 			}
 		}
@@ -918,7 +1030,7 @@ func TestUpdateHostnameFromClient(t *testing.T) {
 			headscale,
 			[]string{
 				"headscale",
-				"node",
+				"nodes",
 				"list",
 				"--output",
 				"json",
@@ -933,7 +1045,7 @@ func TestUpdateHostnameFromClient(t *testing.T) {
 		for _, node := range nodes {
 			hostname := hostnames[node.Id]
 			givenName := fmt.Sprintf("%s-givenname", node.Id)
-			if node.Name != hostname+"NEW" || node.GivenName != givenName {
+			if node.Hostname != hostname+"NEW" || node.Name != givenName {
 				return false
 			}
 		}
@@ -1016,8 +1128,12 @@ func quiescedMapResponseCounts(
 		current, err := mapResponseCountsByType(headscale)
 		assert.NoError(ct, err)
 		assert.NotEmpty(ct, current, "metrics should carry the map response counter")
-		assert.Equal(ct, previous, current[peersMapResponseType],
-			"whole-peer fan-out is still moving")
+		assert.Equal(
+			ct,
+			previous,
+			current[peersMapResponseType],
+			"whole-peer fan-out is still moving",
+		)
 
 		previous = current[peersMapResponseType]
 		counts = current
@@ -1068,11 +1184,18 @@ func TestHostinfoChangeReachesPeersOnlyWhenPeerVisible(t *testing.T) {
 
 	subjectStableID := string(subject.MustStatus().Self.ID)
 	subjectNodeID, err := strconv.ParseUint(subjectStableID, 10, 64)
-	require.NoErrorf(t, err,
-		"headscale issues numeric stable node IDs, got %q", subjectStableID)
+	require.NoErrorf(
+		t,
+		err,
+		"headscale issues numeric stable node IDs, got %q",
+		subjectStableID,
+	)
 
-	baseline := quiescedMapResponseCounts(t, headscale,
-		"registration fan-out should settle before the baseline counter read")
+	baseline := quiescedMapResponseCounts(
+		t,
+		headscale,
+		"registration fan-out should settle before the baseline counter read",
+	)
 
 	// Shields-up moves Hostinfo.ShieldsUp and nothing a peer reads.
 	_, _, err = subject.Execute([]string{"tailscale", "set", "--shields-up=true"})
@@ -1094,22 +1217,30 @@ func TestHostinfoChangeReachesPeersOnlyWhenPeerVisible(t *testing.T) {
 			return
 		}
 
-		assert.True(ct, node.Hostinfo.ShieldsUp,
-			"headscale should have processed the shields-up map request")
+		assert.True(
+			ct,
+			node.Hostinfo.ShieldsUp,
+			"headscale should have processed the shields-up map request",
+		)
 	}, integrationutil.HAConvergeTimeout, 1*time.Second,
 		"headscale should record the shields-up Hostinfo change")
 
-	afterShields := quiescedMapResponseCounts(t, headscale,
-		"map response counter should settle after the shields-up change")
+	afterShields := quiescedMapResponseCounts(
+		t,
+		headscale,
+		"map response counter should settle after the shields-up change",
+	)
 
 	t.Logf("map response counts: baseline=%v afterShields=%v", baseline, afterShields)
 
 	// assert, not require: the peer-visible half below is the other side of
 	// the same contract and its evidence is worth having in the same run.
-	assert.Equal(t,
+	assert.Equal(
+		t,
 		baseline[peersMapResponseType],
 		afterShields[peersMapResponseType],
-		"shields-up touches no Hostinfo field a peer reads, so no peer should be handed the whole node again")
+		"shields-up touches no Hostinfo field a peer reads, so no peer should be handed the whole node again",
+	)
 
 	// Hostname is rendered by every peer, so this one has to travel.
 	const newHostname = "shields-up-renamed"
@@ -1130,23 +1261,33 @@ func TestHostinfoChangeReachesPeersOnlyWhenPeerVisible(t *testing.T) {
 
 			seen = true
 
-			assert.Equal(ct, newHostname, peer.HostName,
-				"peer %s should be seen under its new hostname", subjectStableID)
+			assert.Equal(
+				ct,
+				newHostname,
+				peer.HostName,
+				"peer %s should be seen under its new hostname",
+				subjectStableID,
+			)
 		}
 
 		assert.True(ct, seen, "observer should still have node %s as a peer", subjectStableID)
 	}, integrationutil.HAConvergeTimeout, 1*time.Second,
 		"hostname is peer-visible, so the rename must reach the peer")
 
-	afterHostname := quiescedMapResponseCounts(t, headscale,
-		"map response counter should settle after the hostname change")
+	afterHostname := quiescedMapResponseCounts(
+		t,
+		headscale,
+		"map response counter should settle after the hostname change",
+	)
 
 	t.Logf("map response counts after hostname change: %v", afterHostname)
 
-	require.Greater(t,
+	require.Greater(
+		t,
 		afterHostname[peersMapResponseType],
 		afterShields[peersMapResponseType],
-		"a hostname change is peer-visible and must fan out as a whole-peer resend")
+		"a hostname change is peer-visible and must fan out as a whole-peer resend",
+	)
 }
 
 func TestExpireNode(t *testing.T) {
@@ -1211,10 +1352,10 @@ func TestExpireNode(t *testing.T) {
 			}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "client must report its own status before expiry")
 
 			result, err := headscale.Execute([]string{
-				"headscale", "nodes", "expire", "--identifier", selfID, "--output", "json",
+				"headscale", "nodes", "expire", selfID, "--output", "json",
 			})
 			require.NoError(t, err)
-			var node clientv1.Node
+			var node clientv0.Node
 			require.NoError(t, json.Unmarshal([]byte(result), &node))
 
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -1233,12 +1374,15 @@ func TestExpireNode(t *testing.T) {
 				}
 				for _, current := range nodes {
 					if current.Id == node.Id {
-						assert.False(c, current.Online, "expired node must be offline in the admin API")
+						// The expired node keeps its control session, which the
+						// batcher and its peers below see too.
+						assert.True(c, current.Expired, "expired node must be expired in the admin API")
+						assert.True(c, current.ConnectedToControl, "expired node keeps its control session in the admin API")
 						return
 					}
 				}
 				c.Errorf("expired node %s disappeared", node.Id)
-			}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "Headscale must report the expired node offline")
+			}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "Headscale must report the expired node expired and connected")
 
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				info, err := headscale.DebugBatcher()
@@ -1266,14 +1410,16 @@ func TestExpireNode(t *testing.T) {
 						return
 					}
 					assert.True(c, expired.Expired)
-					assert.False(c, expired.Online)
+					// It keeps its control connection, so it stays online to
+					// its peers, as on Tailscale SaaS.
+					assert.True(c, expired.Online)
 					if assert.NotNil(c, expired.KeyExpiry) {
 						assert.True(c, expired.KeyExpiry.Before(time.Now()))
 					}
-				}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "peer must see the expired node offline")
+				}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "peer must see the expired node expired and online")
 
 				require.EventuallyWithT(t, func(c *assert.CollectT) {
-					_, stderr, _ := peer.Execute([]string{"tailscale", "ping", node.Name})
+					_, stderr, _ := peer.Execute([]string{"tailscale", "ping", node.Hostname})
 					assert.Contains(c, stderr, "node key has expired")
 				}, integrationutil.StatusReadyTimeout, integrationutil.FastPoll, "expired node must not be reachable")
 			}
@@ -1281,7 +1427,7 @@ func TestExpireNode(t *testing.T) {
 			// No tailscale up/login: restoring expiry must recover the client
 			// using its existing node key and control connection.
 			_, err = headscale.Execute([]string{
-				"headscale", "nodes", "expire", "--identifier", node.Id, "--disable",
+				"headscale", "nodes", "set", node.Id, "--expiry", "never",
 			})
 			require.NoError(t, err)
 			require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -1300,7 +1446,7 @@ func TestExpireNode(t *testing.T) {
 				}
 				for _, current := range nodes {
 					if current.Id == node.Id {
-						assert.True(c, current.Online)
+						assert.True(c, current.ConnectedToControl)
 						return
 					}
 				}
@@ -1359,27 +1505,28 @@ func TestSetNodeExpiryInFuture(t *testing.T) {
 
 	result, err := headscale.Execute(
 		[]string{
-			"headscale", "nodes", "expire",
-			"--identifier", "1",
+			"headscale", "nodes", "set", "1",
 			"--output", "json",
 			"--expiry", targetExpiry.Format(time.RFC3339),
 		},
 	)
 	require.NoError(t, err)
 
-	var node clientv1.Node
+	var node clientv0.Node
 	err = json.Unmarshal([]byte(result), &node)
 	require.NoError(t, err)
 
-	require.True(t, node.Expiry.After(time.Now()))
-	require.WithinDuration(t, targetExpiry, *node.Expiry, 2*time.Second)
+	expiry, err := node.Expiry.Get()
+	require.NoError(t, err)
+	require.True(t, expiry.After(time.Now()))
+	require.WithinDuration(t, targetExpiry, expiry, 2*time.Second)
 
 	var nodeKey key.NodePublic
 	err = nodeKey.UnmarshalText([]byte(node.NodeKey))
 	require.NoError(t, err)
 
 	for _, client := range allClients {
-		if client.Hostname() == node.Name {
+		if client.Hostname() == node.Hostname {
 			continue
 		}
 
@@ -1456,39 +1603,34 @@ func TestDisableNodeExpiry(t *testing.T) {
 	// First set an expiry on the node.
 	result, err := headscale.Execute(
 		[]string{
-			"headscale", "nodes", "expire",
-			"--identifier", "1",
+			"headscale", "nodes", "set", "1",
 			"--output", "json",
 			"--expiry", time.Now().Add(time.Hour).Format(time.RFC3339),
 		},
 	)
 	require.NoError(t, err)
 
-	var node clientv1.Node
+	var node clientv0.Node
 	err = json.Unmarshal([]byte(result), &node)
 	require.NoError(t, err)
-	require.NotNil(t, node.Expiry, "node should have an expiry set")
+	require.False(t, node.Expiry.IsNull(), "node should have an expiry set")
 
 	// Now disable the expiry.
 	result, err = headscale.Execute(
 		[]string{
-			"headscale", "nodes", "expire",
-			"--identifier", "1",
+			"headscale", "nodes", "set", "1",
 			"--output", "json",
-			"--disable",
+			"--expiry", "never",
 		},
 	)
 	require.NoError(t, err)
 
-	var nodeDisabled clientv1.Node
+	var nodeDisabled clientv0.Node
 	err = json.Unmarshal([]byte(result), &nodeDisabled)
 	require.NoError(t, err)
 
-	// Expiry should be nil (or zero time) when disabled.
-	if nodeDisabled.Expiry != nil {
-		require.True(t, nodeDisabled.Expiry.IsZero(),
-			"node expiry should be zero/nil after disabling")
-	}
+	// Expiry is null when disabled.
+	require.True(t, nodeDisabled.Expiry.IsNull(), "node expiry should be null after disabling")
 
 	var nodeKey key.NodePublic
 	err = nodeKey.UnmarshalText([]byte(nodeDisabled.NodeKey))
@@ -1496,7 +1638,7 @@ func TestDisableNodeExpiry(t *testing.T) {
 
 	// Verify peers see the node as not expired.
 	for _, client := range allClients {
-		if client.Hostname() == nodeDisabled.Name {
+		if client.Hostname() == nodeDisabled.Hostname {
 			continue
 		}
 
@@ -1588,7 +1730,7 @@ func TestNodeOnlineStatus(t *testing.T) {
 			return
 		}
 
-		var nodes []*clientv1.Node
+		var nodes []*clientv0.Node
 		assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 			result, err := headscale.Execute([]string{
 				"headscale", "nodes", "list", "--output", "json",
@@ -1603,9 +1745,9 @@ func TestNodeOnlineStatus(t *testing.T) {
 				// All nodes should be online
 				assert.Truef(
 					ct,
-					node.Online,
+					node.ConnectedToControl,
 					"expected %s to have online status in Headscale, marked as offline %s after start",
-					node.Name,
+					node.Hostname,
 					time.Since(start),
 				)
 			}
@@ -1757,12 +1899,17 @@ func TestPingAllByIPManyUpDown(t *testing.T) {
 }
 
 // TestNodeDeletionEndsLongPoll verifies that deleting a node ends its map
-// session and tells the client to re-authenticate. Before the fix the deleted
-// node's long poll was orphaned: the client stayed Running forever against a
-// node that no longer existed, and the server could not shut down while that
-// stream was open.
+// session without disturbing its peers. Before the fix the deleted node's long
+// poll was orphaned: the client stayed Running forever against a node that no
+// longer existed, and the server could not shut down while that stream was
+// open.
+//
+// The reconnecting client then gets a bare 404, as from Tailscale's control
+// server. Only clients that read a map 404 as removal reach NeedsLogin; older
+// ones keep retrying, as they do against Tailscale.
 //
 // See: https://github.com/juanfont/headscale/issues/3410
+// See: https://github.com/juanfont/headscale/issues/3688
 func TestNodeDeletionEndsLongPoll(t *testing.T) {
 	IntegrationSkip(t)
 	t.Parallel()
@@ -1790,8 +1937,12 @@ func TestNodeDeletionEndsLongPoll(t *testing.T) {
 	require.NotEmpty(t, allClients)
 
 	for _, client := range allClients {
-		require.NoError(t, client.WaitForRunning(integrationutil.StatusReadyTimeout),
-			"client %s must be Running before the deletion", client.Hostname())
+		require.NoError(
+			t,
+			client.WaitForRunning(integrationutil.StatusReadyTimeout),
+			"client %s must be Running before the deletion",
+			client.Hostname(),
+		)
 	}
 
 	var nodeIDsByName map[string]uint64
@@ -1805,7 +1956,7 @@ func TestNodeDeletionEndsLongPoll(t *testing.T) {
 		ids := make(map[string]uint64, len(nodes))
 
 		for _, node := range nodes {
-			ids[node.Name] = mustParseID(node.Id)
+			ids[node.Hostname] = mustParseID(node.Id)
 		}
 
 		for _, client := range allClients {
@@ -1823,8 +1974,15 @@ func TestNodeDeletionEndsLongPoll(t *testing.T) {
 		require.True(t, ok, "node list must contain client %s", deleted.Hostname())
 		require.NoError(t, headscale.DeleteNode(deletedID))
 
-		require.NoError(t, deleted.WaitForNeedsLogin(integrationutil.StatusReadyTimeout),
-			"deleted client %s must stop polling and ask for a new login", deleted.Hostname())
+		// Clients read a map 404 as removal since 1.106; "unstable" may predate it.
+		if v := deleted.Version(); v == "head" || (v != "unstable" && cmpver.Compare(v, "1.106") >= 0) {
+			require.NoError(
+				t,
+				deleted.WaitForNeedsLogin(integrationutil.StatusReadyTimeout),
+				"deleted client %s must stop polling and ask for a new login",
+				deleted.Hostname(),
+			)
+		}
 
 		for _, client := range allClients[i+1:] {
 			assert.EventuallyWithT(t, func(ct *assert.CollectT) {
@@ -1877,7 +2035,7 @@ func Test2118DeletingOnlineNodePanics(t *testing.T) {
 	require.NoError(t, err)
 
 	// Test list all nodes after added otherUser
-	var nodeList []clientv1.Node
+	var nodeList []clientv0.Node
 	err = executeAndUnmarshal(
 		headscale,
 		[]string{
@@ -1891,8 +2049,8 @@ func Test2118DeletingOnlineNodePanics(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.Len(t, nodeList, 2)
-	assert.True(t, nodeList[0].Online)
-	assert.True(t, nodeList[1].Online)
+	assert.True(t, nodeList[0].ConnectedToControl)
+	assert.True(t, nodeList[1].ConnectedToControl)
 
 	// Delete the first node, which is online
 	_, err = headscale.Execute(
@@ -1900,18 +2058,14 @@ func Test2118DeletingOnlineNodePanics(t *testing.T) {
 			"headscale",
 			"nodes",
 			"delete",
-			"--identifier",
-			// Delete the last added machine
 			nodeList[0].Id,
-			"--output",
-			"json",
 			"--force",
 		},
 	)
 	require.NoError(t, err)
 
 	// Ensure that the node has been deleted, this did not occur due to a panic.
-	var nodeListAfter []clientv1.Node
+	var nodeListAfter []clientv0.Node
 	assert.EventuallyWithT(t, func(ct *assert.CollectT) {
 		err = executeAndUnmarshal(
 			headscale,
@@ -1941,6 +2095,6 @@ func Test2118DeletingOnlineNodePanics(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.Len(t, nodeListAfter, 1)
-	assert.True(t, nodeListAfter[0].Online)
+	assert.True(t, nodeListAfter[0].ConnectedToControl)
 	assert.Equal(t, nodeList[1].Id, nodeListAfter[0].Id)
 }

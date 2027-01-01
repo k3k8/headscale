@@ -70,17 +70,47 @@ func TestSelector(t *testing.T) {
 		area string
 		want bool
 	}{
-		{name: "default runs everything", area: "flake", want: true},
-		{name: "explicit selection", only: "flake,gomod", area: "flake", want: true},
-		{name: "not selected", only: "flake", area: "gomod"},
-		{name: "skip wins over selection", only: "flake", skip: "flake", area: "flake"},
-		{name: "whitespace tolerated", only: " flake , gomod ", area: "gomod", want: true},
+		{
+			name: "default runs everything",
+			area: "flake",
+			want: true,
+		},
+		{
+			name: "explicit selection",
+			only: "flake,gomod",
+			area: "flake",
+			want: true,
+		},
+		{
+			name: "not selected",
+			only: "flake",
+			area: "gomod",
+		},
+		{
+			name: "skip wins over selection",
+			only: "flake",
+			skip: "flake",
+			area: "flake",
+		},
+		{
+			name: "whitespace tolerated",
+			only: " flake , gomod ",
+			area: "gomod",
+			want: true,
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			if got := selector(test.only, test.skip)(test.area); got != test.want {
-				t.Errorf("selector(%q, %q)(%q) = %v, want %v", test.only, test.skip, test.area, got, test.want)
+				t.Errorf(
+					"selector(%q, %q)(%q) = %v, want %v",
+					test.only,
+					test.skip,
+					test.area,
+					got,
+					test.want,
+				)
 			}
 		})
 	}
@@ -102,5 +132,23 @@ func TestDetailKeepsCompareLinks(t *testing.T) {
 
 	if got := sb.String(); !strings.Contains(got, "- "+link+"\n") {
 		t.Errorf("writeDetails() did not render the link unchanged:\n%s", got)
+	}
+}
+
+// Earlier runs left markers in open pull request bodies; the bytes must stay
+// stable or a rerun cannot tell its own marker from a changed one.
+func TestMarkerBytes(t *testing.T) {
+	results := []result{
+		{Area: "gomod", State: stateDropped},
+		{Area: "flake", State: stateApplied},
+		{Area: "tools", State: stateEmpty},
+		{Area: "actions", State: stateSkipped},
+	}
+
+	got := markerOf(results, "tree-sha", "head-sha").render()
+	want := markerPrefix + `{"tree":"tree-sha","head":"head-sha","areas":{"actions":"skipped","flake":"applied","gomod":"dropped","tools":"unchanged"}} -->`
+
+	if got != want {
+		t.Errorf("render() =\n%s\nwant\n%s", got, want)
 	}
 }

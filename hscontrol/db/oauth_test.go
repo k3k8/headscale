@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/bcrypt"
+	"gorm.io/gorm"
 )
 
 // legacyArgon2idHash builds a PHC-encoded Argon2id hash in the form development
@@ -23,8 +24,13 @@ func legacyArgon2idHash(secret string, memory, time uint32, threads uint8) []byt
 	salt := []byte("0123456789abcdef")
 	sum := argon2.IDKey([]byte(secret), salt, time, memory, threads, argon2KeyLen)
 
-	return fmt.Appendf(nil, "$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version, memory, time, threads,
+	return fmt.Appendf(
+		nil,
+		"$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version,
+		memory,
+		time,
+		threads,
 		base64.RawStdEncoding.EncodeToString(salt),
 		base64.RawStdEncoding.EncodeToString(sum),
 	)
@@ -43,23 +49,87 @@ func TestVerifySecret(t *testing.T) {
 		wantErr     error
 		wrongSecret bool
 	}{
-		{name: "sha256", hash: hashSecret(secret)},
-		{name: "sha256 wrong secret", hash: hashSecret(secret), wrongSecret: true, wantErr: errSecretMismatch},
+		{
+			name: "sha256",
+			hash: hashSecret(secret),
+		},
+		{
+			name:        "sha256 wrong secret",
+			hash:        hashSecret(secret),
+			wrongSecret: true,
+			wantErr:     errSecretMismatch,
+		},
 		// TODO(kradalby): remove in 0.32 with bcrypt/Argon2id support.
-		{name: "argon2id legacy", hash: legacyArgon2idHash(secret, 19*1024, 2, 1), wantRehash: true},
-		{name: "argon2id wrong secret", hash: legacyArgon2idHash(secret, 19*1024, 2, 1), wrongSecret: true, wantErr: errSecretMismatch},
-		{name: "bcrypt legacy", hash: bcryptHash, wantRehash: true},
-		{name: "bcrypt wrong secret", hash: bcryptHash, wrongSecret: true, wantErr: errSecretMismatch},
-		{name: "nil hash", hash: nil, wantErr: errSecretHashMalformed},
-		{name: "garbage", hash: []byte("not-a-hash"), wantErr: errSecretHashMalformed},
-		{name: "truncated bcrypt", hash: bcryptHash[:20], wantErr: errSecretHashMalformed},
-		{name: "sha256 bad hex", hash: []byte("$sha256$zz"), wantErr: errSecretHashMalformed},
+		{
+			name:       "argon2id legacy",
+			hash:       legacyArgon2idHash(secret, 19*1024, 2, 1),
+			wantRehash: true,
+		},
+		{
+			name:        "argon2id wrong secret",
+			hash:        legacyArgon2idHash(secret, 19*1024, 2, 1),
+			wrongSecret: true,
+			wantErr:     errSecretMismatch,
+		},
+		{
+			name:       "bcrypt legacy",
+			hash:       bcryptHash,
+			wantRehash: true,
+		},
+		{
+			name:        "bcrypt wrong secret",
+			hash:        bcryptHash,
+			wrongSecret: true,
+			wantErr:     errSecretMismatch,
+		},
+		{
+			name:    "nil hash",
+			hash:    nil,
+			wantErr: errSecretHashMalformed,
+		},
+		{
+			name:    "garbage",
+			hash:    []byte("not-a-hash"),
+			wantErr: errSecretHashMalformed,
+		},
+		{
+			name:    "truncated bcrypt",
+			hash:    bcryptHash[:20],
+			wantErr: errSecretHashMalformed,
+		},
+		{
+			name:    "sha256 bad hex",
+			hash:    []byte("$sha256$zz"),
+			wantErr: errSecretHashMalformed,
+		},
 		// Parameters argon2 would panic on, or that would allocate unbounded
 		// memory, must be rejected before hashing.
-		{name: "argon2id t=0", hash: []byte("$argon2id$v=19$m=19456,t=0,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), wantErr: errSecretHashMalformed},
-		{name: "argon2id p=0", hash: []byte("$argon2id$v=19$m=19456,t=2,p=0$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), wantErr: errSecretHashMalformed},
-		{name: "argon2id huge memory", hash: []byte("$argon2id$v=19$m=4294967295,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), wantErr: errSecretHashMalformed},
-		{name: "argon2id empty key", hash: []byte("$argon2id$v=19$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$"), wantErr: errSecretHashMalformed},
+		{
+			name: "argon2id t=0",
+			hash: []byte(
+				"$argon2id$v=19$m=19456,t=0,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			),
+			wantErr: errSecretHashMalformed,
+		},
+		{
+			name: "argon2id p=0",
+			hash: []byte(
+				"$argon2id$v=19$m=19456,t=2,p=0$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			),
+			wantErr: errSecretHashMalformed,
+		},
+		{
+			name: "argon2id huge memory",
+			hash: []byte(
+				"$argon2id$v=19$m=4294967295,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+			),
+			wantErr: errSecretHashMalformed,
+		},
+		{
+			name:    "argon2id empty key",
+			hash:    []byte("$argon2id$v=19$m=19456,t=2,p=1$MDEyMzQ1Njc4OWFiY2RlZg$"),
+			wantErr: errSecretHashMalformed,
+		},
 	}
 
 	for _, tt := range tests {
@@ -85,7 +155,10 @@ func TestVerifySecret(t *testing.T) {
 	// A malformed hash must not leak a limiter slot: after more failures than
 	// the limiter holds, a legacy verify still completes.
 	for range cap(legacyHashLimiter) + 1 {
-		_, _ = verifySecret([]byte("$argon2id$v=19$m=19456,t=0,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAA"), secret)
+		_, _ = verifySecret(
+			[]byte("$argon2id$v=19$m=19456,t=0,p=1$MDEyMzQ1Njc4OWFiY2RlZg$AAAA"),
+			secret,
+		)
 	}
 
 	_, err = verifySecret(bcryptHash, secret)
@@ -128,6 +201,73 @@ func TestVerifySecretConcurrent(t *testing.T) {
 	}
 }
 
+// TODO(kradalby): remove in 0.32 with bcrypt/Argon2id support.
+func TestVerifySecretGivesUpWhenLimiterBusy(t *testing.T) {
+	const secret = "s3cr3t"
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(secret), bcrypt.MinCost)
+	require.NoError(t, err)
+
+	previousWait := legacyHashWait
+	legacyHashWait = 10 * time.Millisecond
+
+	t.Cleanup(func() { legacyHashWait = previousWait })
+
+	for range cap(legacyHashLimiter) {
+		legacyHashLimiter <- struct{}{}
+	}
+
+	release := sync.OnceFunc(func() {
+		for range cap(legacyHashLimiter) {
+			<-legacyHashLimiter
+		}
+	})
+
+	var wg sync.WaitGroup
+
+	defer func() {
+		release()
+		wg.Wait()
+	}()
+
+	_, err = verifySecret(hashSecret(secret), secret)
+	require.NoError(t, err)
+
+	type result struct {
+		needsRehash bool
+		err         error
+	}
+
+	const n = 8
+
+	results := make(chan result, n)
+	for range n {
+		wg.Go(func() {
+			needsRehash, err := verifySecret(hash, secret)
+			results <- result{needsRehash: needsRehash, err: err}
+		})
+	}
+
+	deadline := time.After(time.Second)
+
+	for range n {
+		select {
+		case got := <-results:
+			require.ErrorIs(t, got.err, ErrLegacyHashBusy)
+			assert.False(t, got.needsRehash)
+		case <-deadline:
+			t.Fatal("legacy verification did not give up while the limiter was full")
+		}
+	}
+
+	release()
+	wg.Wait()
+
+	needsRehash, err := verifySecret(hash, secret)
+	require.NoError(t, err)
+	assert.True(t, needsRehash)
+}
+
 // TestGenerateSecret verifies the unified key shape
 // <prefix><identifier(12)>-<secret(64)> and that the stored hash verifies the
 // secret without needing a rehash.
@@ -148,7 +288,7 @@ func TestGenerateSecret(t *testing.T) {
 }
 
 func TestOAuthClientCreateAndAuthenticate(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	secret, client, err := db.CreateOAuthClient(
@@ -179,7 +319,9 @@ func TestOAuthClientCreateAndAuthenticate(t *testing.T) {
 	require.ErrorIs(t, err, ErrOAuthClientFailedToParse)
 
 	// A wrong secret for a real client id reads as an unknown client.
-	_, err = db.AuthenticateOAuthClient("hskey-client-" + client.ClientID + "-" + strings.Repeat("0", 64))
+	_, err = db.AuthenticateOAuthClient(
+		"hskey-client-" + client.ClientID + "-" + strings.Repeat("0", 64),
+	)
 	require.ErrorIs(t, err, ErrOAuthClientNotFound)
 	require.ErrorIs(t, err, errSecretMismatch)
 }
@@ -188,7 +330,7 @@ func TestOAuthClientCreateAndAuthenticate(t *testing.T) {
 // authenticates under the tskey-client- alias, and that only a leading prefix
 // is recognised.
 func TestOAuthClientAuthenticateTailscalePrefix(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	secret, client, err := db.CreateOAuthClient(
@@ -214,7 +356,10 @@ func TestOAuthClientAuthenticateTailscalePrefix(t *testing.T) {
 
 	// A wrong secret under the alias parses but fails verification.
 	_, err = db.AuthenticateOAuthClient(
-		types.TailscaleOAuthClientPrefix + client.ClientID + "-" + strings.Repeat("0", 64),
+		types.TailscaleOAuthClientPrefix + client.ClientID + "-" + strings.Repeat(
+			"0",
+			64,
+		),
 	)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrOAuthClientFailedToParse)
@@ -233,10 +378,15 @@ func TestOAuthClientAuthenticateTailscalePrefix(t *testing.T) {
 }
 
 func TestOAuthClientRevoke(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
-	secret, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
+	secret, client, err := db.CreateOAuthClient(
+		[]string{"auth_keys"},
+		[]string{"tag:ci"},
+		"",
+		nil,
+	)
 	require.NoError(t, err)
 
 	// A token minted by the client survives only until the client is revoked.
@@ -245,17 +395,48 @@ func TestOAuthClientRevoke(t *testing.T) {
 
 	require.NoError(t, db.RevokeOAuthClient(client.ClientID))
 
-	// The client no longer authenticates and a repeated revoke is a clean 404.
+	// The client no longer authenticates and its tokens are gone, but it stays
+	// readable as revoked, and a repeated revoke keeps the first time, as on
+	// Tailscale (probe-G H6-H8).
 	_, err = db.AuthenticateOAuthClient(secret)
+	require.ErrorIs(t, err, ErrOAuthClientRevoked)
+
+	var tokens int64
+	require.NoError(t, db.DB.Model(&types.Credential{}).
+		Where("kind = ? AND client_id = ?", types.CredentialOAuthToken, client.ClientID).
+		Count(&tokens).Error)
+	assert.Zero(t, tokens)
+
+	revoked, err := db.GetOAuthClientByClientID(client.ClientID)
+	require.NoError(t, err)
+	require.NotNil(t, revoked.Revoked)
+
+	require.NoError(t, db.RevokeOAuthClient(client.ClientID))
+	again, err := db.GetOAuthClientByClientID(client.ClientID)
+	require.NoError(t, err)
+	assert.Equal(t, revoked.Revoked, again.Revoked)
+
+	require.ErrorIs(t, db.RevokeOAuthClient("unknown"), ErrOAuthClientNotFound)
+
+	// The collector removes it once the retention window has passed.
+	n, err := db.DestroyRevokedCredentialsBefore(revoked.Revoked.Add(time.Second))
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), n)
+
+	_, err = db.GetOAuthClientByClientID(client.ClientID)
 	require.Error(t, err)
-	require.ErrorIs(t, db.RevokeOAuthClient(client.ClientID), ErrOAuthClientNotFound)
 }
 
 func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
-	_, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
+	_, client, err := db.CreateOAuthClient(
+		[]string{"auth_keys"},
+		[]string{"tag:ci"},
+		"",
+		nil,
+	)
 	require.NoError(t, err)
 
 	future := time.Now().Add(time.Hour)
@@ -273,6 +454,12 @@ func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
 	assert.Equal(t, client.ClientID, got.ClientID)
 	assert.Equal(t, []string{"auth_keys"}, got.Scopes)
 	assert.Equal(t, []string{"tag:ci"}, got.Tags)
+
+	// The prefix must start the token, not merely appear in it.
+	for _, s := range []string{"x" + tokenStr, " " + tokenStr} {
+		_, err = db.AuthenticateAccessToken(s)
+		require.ErrorIs(t, err, ErrAccessTokenFailedToParse, "%q", s)
+	}
 
 	// An expired token is rejected even though the row still exists.
 	past := time.Now().Add(-time.Hour)
@@ -297,7 +484,12 @@ func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
 	_ = token
 
 	_, err = db.AuthenticateAPIKey(apiKeyStr)
-	require.ErrorIs(t, err, ErrAPIKeyExpired, "expired API key must survive the token reaper")
+	require.ErrorIs(
+		t,
+		err,
+		ErrAPIKeyExpired,
+		"expired API key must survive the token reaper",
+	)
 
 	_, err = db.GetPreAuthKeyByID(pak.ID)
 	require.NoError(t, err, "expired pre-auth key must survive the token reaper")
@@ -310,14 +502,24 @@ func TestOAuthAccessTokenMintAuthenticateExpire(t *testing.T) {
 // longer exists (orphaned by a delete/revoke race) is rejected, even though the
 // token row itself is valid and unexpired.
 func TestAccessTokenRejectedWhenClientGone(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
-	_, client, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
+	_, client, err := db.CreateOAuthClient(
+		[]string{"auth_keys"},
+		[]string{"tag:ci"},
+		"",
+		nil,
+	)
 	require.NoError(t, err)
 
 	future := time.Now().Add(time.Hour)
-	tokenStr, _, err := db.MintAccessToken(client.ClientID, []string{"auth_keys"}, []string{"tag:ci"}, &future)
+	tokenStr, _, err := db.MintAccessToken(
+		client.ClientID,
+		[]string{"auth_keys"},
+		[]string{"tag:ci"},
+		&future,
+	)
 	require.NoError(t, err)
 
 	_, err = db.AuthenticateAccessToken(tokenStr)
@@ -325,21 +527,37 @@ func TestAccessTokenRejectedWhenClientGone(t *testing.T) {
 
 	// Delete only the client row, leaving the token orphaned (the state a
 	// mint/revoke race or manual deletion would produce).
-	require.NoError(t, db.DB.Where("kind = ? AND identifier = ?", types.CredentialOAuthClient, client.ClientID).Delete(&types.Credential{}).Error)
+	require.NoError(
+		t,
+		db.DB.Where("kind = ? AND identifier = ?", types.CredentialOAuthClient, client.ClientID).
+			Delete(&types.Credential{}).
+			Error,
+	)
 
 	_, err = db.AuthenticateAccessToken(tokenStr)
 	require.ErrorIs(t, err, ErrAccessTokenClientRevoked)
 
 	// A soft-revoked client (row present, Revoked set) is likewise rejected.
-	_, client2, err := db.CreateOAuthClient([]string{"auth_keys"}, []string{"tag:ci"}, "", nil)
+	_, client2, err := db.CreateOAuthClient(
+		[]string{"auth_keys"},
+		[]string{"tag:ci"},
+		"",
+		nil,
+	)
 	require.NoError(t, err)
 
-	tokenStr2, _, err := db.MintAccessToken(client2.ClientID, []string{"auth_keys"}, []string{"tag:ci"}, &future)
+	tokenStr2, _, err := db.MintAccessToken(
+		client2.ClientID,
+		[]string{"auth_keys"},
+		[]string{"tag:ci"},
+		&future,
+	)
 	require.NoError(t, err)
 
 	now := time.Now()
 	require.NoError(t, db.DB.Model(&types.Credential{}).
-		Where("kind = ? AND identifier = ?", types.CredentialOAuthClient, client2.ClientID).Update("revoked", now).Error)
+		Where("kind = ? AND identifier = ?", types.CredentialOAuthClient, client2.ClientID).
+		Update("revoked", now).Error)
 
 	_, err = db.AuthenticateAccessToken(tokenStr2)
 	require.ErrorIs(t, err, ErrAccessTokenClientRevoked)
@@ -353,19 +571,45 @@ func TestOAuthClientCreateRejectsUnknownScopes(t *testing.T) {
 		scopes []string
 		valid  bool
 	}{
-		{name: "known write and read scopes", scopes: []string{"auth_keys", "devices:core:read"}, valid: true},
-		{name: "super scopes", scopes: []string{"all", "all:read"}, valid: true},
-		{name: "arbitrary scope", scopes: []string{"EVIL:superuser"}},
-		{name: "path traversal", scopes: []string{"../../etc/passwd"}},
-		{name: "wildcard", scopes: []string{"*::*"}},
-		{name: "empty scope", scopes: []string{""}},
-		{name: "wrong case", scopes: []string{"AUTH_KEYS"}},
-		{name: "one unknown among known", scopes: []string{"auth_keys", "devices:everything"}},
+		{
+			name:   "known write and read scopes",
+			scopes: []string{"auth_keys", "devices:core:read"},
+			valid:  true,
+		},
+		{
+			name:   "super scopes",
+			scopes: []string{"all", "all:read"},
+			valid:  true,
+		},
+		{
+			name:   "arbitrary scope",
+			scopes: []string{"EVIL:superuser"},
+		},
+		{
+			name:   "path traversal",
+			scopes: []string{"../../etc/passwd"},
+		},
+		{
+			name:   "wildcard",
+			scopes: []string{"*::*"},
+		},
+		{
+			name:   "empty scope",
+			scopes: []string{""},
+		},
+		{
+			name:   "wrong case",
+			scopes: []string{"AUTH_KEYS"},
+		},
+		{
+			name:   "one unknown among known",
+			scopes: []string{"auth_keys", "devices:everything"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			db, err := newSQLiteTestDB()
+			db, err := newSQLiteTestDB(t)
 			require.NoError(t, err)
 
 			_, client, err := db.CreateOAuthClient(tt.scopes, []string{"tag:ci"}, "", nil)
@@ -389,7 +633,7 @@ func TestOAuthClientCreateRejectsUnknownScopes(t *testing.T) {
 // TestOAuthClientCreateReportsEveryUnknownScope asserts validation does not stop
 // at the first bad scope, so a caller can fix them all in one pass.
 func TestOAuthClientCreateReportsEveryUnknownScope(t *testing.T) {
-	db, err := newSQLiteTestDB()
+	db, err := newSQLiteTestDB(t)
 	require.NoError(t, err)
 
 	_, _, err = db.CreateOAuthClient(
@@ -401,4 +645,81 @@ func TestOAuthClientCreateReportsEveryUnknownScope(t *testing.T) {
 	require.ErrorIs(t, err, ErrOAuthClientScopeInvalid)
 	assert.Contains(t, err.Error(), "devices:everything")
 	assert.Contains(t, err.Error(), "EVIL:superuser")
+}
+
+// TestMintAccessTokenKeepsNewestPerClient: minting needs only the client
+// secret, so the rows one client can hold must be bounded.
+func TestMintAccessTokenKeepsNewestPerClient(t *testing.T) {
+	test := func(t *testing.T, db *HSDatabase) {
+		t.Helper()
+
+		_, client, err := db.CreateOAuthClient([]string{"users:read"}, nil, "", nil)
+		require.NoError(t, err)
+		_, other, err := db.CreateOAuthClient([]string{"users:read"}, nil, "", nil)
+		require.NoError(t, err)
+
+		future := time.Now().Add(time.Hour)
+		otherTok, _, err := db.MintAccessToken(other.ClientID, other.Scopes, nil, &future)
+		require.NoError(t, err)
+
+		toks := make([]string, maxAccessTokensPerClient+2)
+		for i := range toks {
+			toks[i], _, err = db.MintAccessToken(
+				client.ClientID,
+				[]string{"users:read", "users:read"},
+				nil,
+				&future,
+			)
+			require.NoError(t, err)
+		}
+
+		var rows int64
+		require.NoError(t, db.DB.Model(&types.Credential{}).
+			Where("kind = ? AND client_id = ?", types.CredentialOAuthToken, client.ClientID).
+			Count(&rows).Error)
+		assert.EqualValues(t, maxAccessTokensPerClient, rows)
+
+		for _, tok := range toks[:2] {
+			_, err = db.AuthenticateAccessToken(tok)
+			require.ErrorIs(t, err, ErrAccessTokenNotFound)
+		}
+
+		for _, tok := range []string{toks[2], toks[len(toks)-1], otherTok} {
+			at, err := db.AuthenticateAccessToken(tok)
+			require.NoError(t, err)
+			assert.Equal(t, []string{"users:read"}, at.Scopes)
+		}
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		db, err := newSQLiteTestDB(t)
+		require.NoError(t, err)
+
+		test(t, db)
+	})
+	t.Run("postgres", func(t *testing.T) {
+		test(t, newPostgresTestDB(t))
+	})
+}
+
+// TestOAuthClientMakerGone: a client whose maker was deleted while the
+// request ran is made, with no maker, as the maker's delete leaves the
+// clients it made.
+func TestOAuthClientMakerGone(t *testing.T) {
+	db, err := newSQLiteTestDB(t)
+	require.NoError(t, err)
+
+	gone := types.UserID(999)
+
+	stored, err := Write(db.DB, func(tx *gorm.DB) (*types.Credential, error) {
+		c, _, err := CreateOAuthClientFrom(
+			tx,
+			NewOAuthClient{Scopes: []string{"all"}, CreatedBy: &gone},
+		)
+
+		return c, err
+	})
+	require.NoError(t, err)
+	require.Nil(t, stored.UserID)
+	require.Nil(t, stored.User)
 }

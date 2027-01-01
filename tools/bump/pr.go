@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -16,6 +18,8 @@ const skipLabel = "no-autoupdate"
 // closedCooldown is how long a rejected change is left alone. Reopening the
 // same diff the next morning is how an automation earns itself an ignore rule.
 const closedCooldown = 7 * 24 * time.Hour
+
+var errHeadMoved = errors.New("HEAD moved after the gate")
 
 type prState struct {
 	Number     int    `json:"number"`
@@ -41,12 +45,22 @@ func (p *prState) hasLabel(name string) bool {
 
 // lookupPR finds the most recent pull request for branch, in any state.
 func lookupPR(ctx context.Context, r *repo, slug, branch string) (*prState, error) {
-	out, err := r.run(ctx, "gh", "pr", "list",
-		"--repo", slug,
-		"--head", branch,
-		"--state", "all",
-		"--limit", "5",
-		"--json", "number,state,body,headRefOid,labels,closedAt,updatedAt")
+	out, err := r.run(
+		ctx,
+		"gh",
+		"pr",
+		"list",
+		"--repo",
+		slug,
+		"--head",
+		branch,
+		"--state",
+		"all",
+		"--limit",
+		"5",
+		"--json",
+		"number,state,body,headRefOid,labels,closedAt,updatedAt",
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -80,27 +94,68 @@ type publishOptions struct {
 	Title  string
 	Gate   string
 	Force  bool
+	// Head is the commit the gate passed; publish pushes nothing else.
+	Head string
 	// Lease is the branch tip the run started from, when it updates an open
 	// pull request; Carried lists hand-pushed commits it built on.
 	Lease   string
 	Carried []string
 }
 
+// handoff is a gated run waiting to be published. Publishing in a later step
+// keeps the write token away from the gate, which builds freshly bumped
+// dependencies, and mints it after the gate, which can outlive it.
+type handoff struct {
+	Options publishOptions
+	Body    string
+}
+
+func writeHandoff(path string, h handoff) error {
+	// null, as v1 wrote it, so a nil Carried reads back nil.
+	data, err := json.Marshal(h, json.FormatNilSliceAsNull(true))
+	if err != nil {
+		return fmt.Errorf("encoding handoff: %w", err)
+	}
+
+	if err := os.WriteFile(path, data, 0o600); err != nil { //nolint:noinlineerr
+		return fmt.Errorf("writing handoff: %w", err)
+	}
+
+	return nil
+}
+
+func readHandoff(path string) (handoff, error) {
+	var h handoff
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return h, fmt.Errorf("reading handoff: %w", err)
+	}
+
+	if err := json.Unmarshal(data, &h); err != nil { //nolint:noinlineerr
+		return h, fmt.Errorf("decoding handoff: %w", err)
+	}
+
+	return h, nil
+}
+
 // publish force-pushes the rebuilt branch and puts it in front of a human:
 // reusing the open pull request if there is one, opening a new one once the
 // last was merged, and staying out of the way when the last was rejected.
-func publish(ctx context.Context, r *repo, opt publishOptions, results []result) error {
-	tree, err := treeSHA(ctx, r)
-	if err != nil {
-		return err
-	}
-
+func publish(ctx context.Context, r *repo, opt publishOptions, body string) error {
 	head, err := headSHA(ctx, r)
 	if err != nil {
 		return err
 	}
 
-	body := renderBody(results, markerOf(results, tree, head), opt.Gate, opt.Carried)
+	if head != opt.Head {
+		return fmt.Errorf("%w: gated %s, HEAD is %s", errHeadMoved, opt.Head, head)
+	}
+
+	tree, err := treeSHA(ctx, r)
+	if err != nil {
+		return err
+	}
 
 	pr, err := lookupPR(ctx, r, opt.Slug, opt.Branch)
 	if err != nil {
@@ -108,7 +163,11 @@ func publish(ctx context.Context, r *repo, opt publishOptions, results []result)
 	}
 
 	if pr != nil && pr.hasLabel(skipLabel) {
-		log.Printf("pull request #%d is labelled %s; leaving it alone", pr.Number, skipLabel)
+		log.Printf(
+			"pull request #%d is labelled %s; leaving it alone",
+			pr.Number,
+			skipLabel,
+		)
 
 		return nil
 	}
@@ -119,9 +178,13 @@ func publish(ctx context.Context, r *repo, opt publishOptions, results []result)
 
 	if pr != nil && pr.State == "CLOSED" {
 		prev, ok := parseMarker(pr.Body)
-		if ok && prev.Tree == tree && !opt.Force && time.Since(pr.ClosedAt) < closedCooldown {
-			log.Printf("identical tree was closed unmerged in #%d on %s; skipping",
-				pr.Number, pr.ClosedAt.Format(time.DateOnly))
+		if ok && prev.Tree == tree && !opt.Force &&
+			time.Since(pr.ClosedAt) < closedCooldown {
+			log.Printf(
+				"identical tree was closed unmerged in #%d on %s; skipping",
+				pr.Number,
+				pr.ClosedAt.Format(time.DateOnly),
+			)
 
 			return nil
 		}
@@ -129,7 +192,8 @@ func publish(ctx context.Context, r *repo, opt publishOptions, results []result)
 		body = fmt.Sprintf("Previously closed unmerged: #%d\n\n%s", pr.Number, body)
 	}
 
-	if err := forcePush(ctx, r, opt.Remote, opt.Branch, ""); err != nil { //nolint:noinlineerr
+	//nolint:noinlineerr
+	if err := forcePush(ctx, r, opt.Remote, opt.Branch, ""); err != nil {
 		return err
 	}
 
@@ -139,13 +203,30 @@ func publish(ctx context.Context, r *repo, opt publishOptions, results []result)
 // updateOpen refreshes an existing pull request in place. Hand-pushed commits
 // were carried when the branch was built; the lease keeps the push from
 // overwriting any that landed during the run.
-func updateOpen(ctx context.Context, r *repo, opt publishOptions, pr *prState, body string) error {
+func updateOpen(
+	ctx context.Context,
+	r *repo,
+	opt publishOptions,
+	pr *prState,
+	body string,
+) error {
 	err := forcePush(ctx, r, opt.Remote, opt.Branch, opt.Lease)
 	if err != nil {
 		return err
 	}
 
-	if _, err := r.run(ctx, "gh", "pr", "edit", strconv.Itoa(pr.Number), "--repo", opt.Slug, "--body", body); err != nil { //nolint:noinlineerr
+	//nolint:noinlineerr
+	if _, err := r.run(
+		ctx,
+		"gh",
+		"pr",
+		"edit",
+		strconv.Itoa(pr.Number),
+		"--repo",
+		opt.Slug,
+		"--body",
+		body,
+	); err != nil {
 		return err
 	}
 
@@ -155,19 +236,32 @@ func updateOpen(ctx context.Context, r *repo, opt publishOptions, pr *prState, b
 }
 
 func createPR(ctx context.Context, r *repo, opt publishOptions, body string) error {
-	out, err := r.run(ctx, "gh", "pr", "create",
-		"--repo", opt.Slug,
-		"--base", opt.Base,
-		"--head", opt.Branch,
-		"--title", opt.Title,
-		"--body", body)
+	out, err := r.run(
+		ctx,
+		"gh",
+		"pr",
+		"create",
+		"--repo",
+		opt.Slug,
+		"--base",
+		opt.Base,
+		"--head",
+		opt.Branch,
+		"--title",
+		opt.Title,
+		"--body",
+		body,
+	)
 	if err != nil {
 		// The branch is already pushed at this point, so a failure here costs
 		// the pull request, not the work. Say so: the usual cause is a token
 		// without pull request write, and the fix is a token change plus a
 		// re-run, not redoing the bump by hand.
-		return fmt.Errorf("%w (branch %s is pushed; open the pull request by hand or fix the token and re-run)",
-			err, opt.Branch)
+		return fmt.Errorf(
+			"%w (branch %s is pushed; open the pull request by hand or fix the token and re-run)",
+			err,
+			opt.Branch,
+		)
 	}
 
 	log.Printf("opened pull request %s", strings.TrimSpace(out))
@@ -177,9 +271,26 @@ func createPR(ctx context.Context, r *repo, opt publishOptions, body string) err
 
 // commentOnce posts body unless the pull request already has it, so a
 // condition that persists across daily runs is reported once.
-func commentOnce(ctx context.Context, r *repo, slug string, number int, body string) error {
-	out, err := r.run(ctx, "gh", "pr", "view", strconv.Itoa(number), "--repo", slug,
-		"--json", "comments", "--jq", ".comments[].body")
+func commentOnce(
+	ctx context.Context,
+	r *repo,
+	slug string,
+	number int,
+	body string,
+) error {
+	out, err := r.run(
+		ctx,
+		"gh",
+		"pr",
+		"view",
+		strconv.Itoa(number),
+		"--repo",
+		slug,
+		"--json",
+		"comments",
+		"--jq",
+		".comments[].body",
+	)
 	if err != nil {
 		return err
 	}
@@ -188,7 +299,17 @@ func commentOnce(ctx context.Context, r *repo, slug string, number int, body str
 		return nil
 	}
 
-	_, err = r.run(ctx, "gh", "pr", "comment", strconv.Itoa(number), "--repo", slug, "--body", body)
+	_, err = r.run(
+		ctx,
+		"gh",
+		"pr",
+		"comment",
+		strconv.Itoa(number),
+		"--repo",
+		slug,
+		"--body",
+		body,
+	)
 
 	return err
 }

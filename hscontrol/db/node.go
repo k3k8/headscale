@@ -17,7 +17,6 @@ import (
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
 	"tailscale.com/types/key"
-	"tailscale.com/util/dnsname"
 )
 
 const (
@@ -27,9 +26,6 @@ const (
 	// defaultTestNodePrefix is the default hostname prefix for nodes created in tests.
 	defaultTestNodePrefix = "testnode"
 )
-
-// ErrNodeNameNotUnique is returned when a node name is not unique.
-var ErrNodeNameNotUnique = errors.New("node name is not unique")
 
 // preloadNode returns a session that eager-loads a node's AuthKey, the
 // AuthKey's User, and the node's User. The AuthKey is filtered to pre-auth
@@ -54,14 +50,21 @@ var (
 // ListPeers returns peers of node, regardless of any Policy or if the node is expired.
 // If no peer IDs are given, all peers are returned.
 // If at least one peer ID is given, only these peer nodes will be returned.
-func (hsdb *HSDatabase) ListPeers(nodeID types.NodeID, peerIDs ...types.NodeID) (types.Nodes, error) {
+func (hsdb *HSDatabase) ListPeers(
+	nodeID types.NodeID,
+	peerIDs ...types.NodeID,
+) (types.Nodes, error) {
 	return ListPeers(hsdb.DB, nodeID, peerIDs...)
 }
 
 // ListPeers returns peers of node, regardless of any Policy or if the node is expired.
 // If no peer IDs are given, all peers are returned.
 // If at least one peer ID is given, only these peer nodes will be returned.
-func ListPeers(tx *gorm.DB, nodeID types.NodeID, peerIDs ...types.NodeID) (types.Nodes, error) {
+func ListPeers(
+	tx *gorm.DB,
+	nodeID types.NodeID,
+	peerIDs ...types.NodeID,
+) (types.Nodes, error) {
 	nodes := types.Nodes{}
 
 	err := preloadNode(tx).
@@ -100,9 +103,7 @@ func (hsdb *HSDatabase) ListEphemeralNodes() (types.Nodes, error) {
 	return Read(hsdb.DB, func(rx *gorm.DB) (types.Nodes, error) {
 		nodes := types.Nodes{}
 
-		err := rx.Joins("AuthKey").
-			Where(`"AuthKey"."ephemeral" = true AND "AuthKey"."kind" = ?`, types.CredentialPreAuthKey).
-			Find(&nodes).Error
+		err := rx.Joins("AuthKey").Where("nodes.ephemeral = true").Find(&nodes).Error
 		if err != nil {
 			return nil, err
 		}
@@ -181,35 +182,10 @@ func (hsdb *HSDatabase) SetLastSeen(nodeID types.NodeID, lastSeen time.Time) err
 // SetLastSeen sets a node's last seen field indicating that we
 // have recently communicating with this node.
 func SetLastSeen(tx *gorm.DB, nodeID types.NodeID, lastSeen time.Time) error {
-	return tx.Model(&types.Node{}).Where("id = ?", nodeID).Update("last_seen", lastSeen).Error
-}
-
-// RenameNode takes a [types.Node] struct and a new [types.Node.GivenName] for the nodes
-// and renames it. Validation should be done in the state layer before calling this function.
-func RenameNode(tx *gorm.DB,
-	nodeID types.NodeID, newName string,
-) error {
-	err := dnsname.ValidLabel(newName)
-	if err != nil {
-		return fmt.Errorf("renaming node: %w", err)
-	}
-
-	// Check if the new name is unique
-	var count int64
-
-	if err := tx.Model(&types.Node{}).Where("given_name = ? AND id != ?", newName, nodeID).Count(&count).Error; err != nil { //nolint:noinlineerr
-		return fmt.Errorf("checking name uniqueness: %w", err)
-	}
-
-	if count > 0 {
-		return ErrNodeNameNotUnique
-	}
-
-	if err := tx.Model(&types.Node{}).Where("id = ?", nodeID).Update("given_name", newName).Error; err != nil { //nolint:noinlineerr
-		return fmt.Errorf("renaming node in database: %w", err)
-	}
-
-	return nil
+	return tx.Model(&types.Node{}).
+		Where("id = ?", nodeID).
+		Update("last_seen", lastSeen).
+		Error
 }
 
 func (hsdb *HSDatabase) NodeSetExpiry(nodeID types.NodeID, expiry *time.Time) error {
@@ -232,40 +208,37 @@ func (hsdb *HSDatabase) DeleteNode(node *types.Node) error {
 
 // DeleteNode deletes a [types.Node] from the database.
 // Caller is responsible for notifying all of change.
+// Returns [ErrNodeNotFound] when the row is already gone, so only the call
+// that removed it acts on the deletion.
 func DeleteNode(tx *gorm.DB,
 	node *types.Node,
 ) error {
 	// Unscoped causes the node to be fully removed from the database.
-	err := tx.Unscoped().Delete(&types.Node{}, node.ID).Error
-	if err != nil {
-		return err
+	result := tx.Unscoped().Delete(&types.Node{}, node.ID)
+	if result.Error != nil {
+		return result.Error
+	}
+
+	if result.RowsAffected == 0 {
+		return ErrNodeNotFound
 	}
 
 	return nil
 }
 
-// DeleteEphemeralNode deletes a [types.Node] from the database, note that this method
-// will remove it straight, and not notify any changes or consider any routes.
-// It is intended for Ephemeral nodes.
-func (hsdb *HSDatabase) DeleteEphemeralNode(
-	nodeID types.NodeID,
-) error {
-	return hsdb.Write(func(tx *gorm.DB) error {
-		err := tx.Unscoped().Delete(&types.Node{}, nodeID).Error
-		if err != nil {
-			return err
-		}
-
-		return nil
-	})
-}
-
 // RegisterNodeForTest is used only for testing purposes to register a node directly in the database.
 // Production code should use [state.State.HandleNodeFromAuthPath] or [state.State.HandleNodeFromPreAuthKey].
-func RegisterNodeForTest(tx *gorm.DB, node types.Node, ipv4 *netip.Addr, ipv6 *netip.Addr) (*types.Node, error) {
+func RegisterNodeForTest(
+	tx *gorm.DB,
+	node types.Node,
+	ipv4 *netip.Addr,
+	ipv6 *netip.Addr,
+) (*types.Node, error) {
 	if !testing.Testing() {
 		panic("RegisterNodeForTest can only be called during tests")
 	}
+
+	node.Approved = true
 
 	logEvent := log.Debug().
 		Str(zf.NodeHostname, node.Hostname).
@@ -376,8 +349,8 @@ func NodeSetMachineKey(
 
 // EphemeralGarbageCollector is a garbage collector that will delete nodes after
 // a certain amount of time.
-// It is used to delete ephemeral nodes ([types.Node.IsEphemeral]) that have disconnected and should be
-// cleaned up.
+// It is used to delete ephemeral nodes ([types.Node.IsEphemeral]) that have disconnected, or never
+// connected, and should be cleaned up.
 type EphemeralGarbageCollector struct {
 	mu sync.Mutex
 
@@ -387,8 +360,14 @@ type EphemeralGarbageCollector struct {
 	// was superseded by a Cancel or reschedule can be recognised and dropped.
 	gen uint64
 
-	deleteCh chan pendingDeletion
-	cancelCh chan struct{}
+	deleteCh  chan pendingDeletion
+	cancelCh  chan struct{}
+	closeOnce sync.Once
+
+	// closed stops new deletions; deletes holds the running ones, which
+	// Close waits for. Both under mu.
+	closed  bool
+	deletes sync.WaitGroup
 }
 
 // ephemeralTimer pairs a node's pending-deletion timer with a done channel
@@ -411,7 +390,9 @@ type pendingDeletion struct {
 
 // NewEphemeralGarbageCollector creates a new [EphemeralGarbageCollector], it takes
 // a deleteFunc that will be called when a node is scheduled for deletion.
-func NewEphemeralGarbageCollector(deleteFunc func(types.NodeID)) *EphemeralGarbageCollector {
+func NewEphemeralGarbageCollector(
+	deleteFunc func(types.NodeID),
+) *EphemeralGarbageCollector {
 	return &EphemeralGarbageCollector{
 		toBeDeleted: make(map[types.NodeID]ephemeralTimer),
 		deleteCh:    make(chan pendingDeletion, 10),
@@ -420,18 +401,23 @@ func NewEphemeralGarbageCollector(deleteFunc func(types.NodeID)) *EphemeralGarba
 	}
 }
 
-// Close stops the garbage collector.
+// Close stops the garbage collector. It is safe to call more than once.
 func (e *EphemeralGarbageCollector) Close() {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	// Stop all timers
 	for _, t := range e.toBeDeleted {
 		t.timer.Stop()
 	}
 
+	e.closed = true
+
 	// Close the cancel channel to signal all goroutines to exit
-	close(e.cancelCh)
+	e.closeOnce.Do(func() { close(e.cancelCh) })
+	e.mu.Unlock()
+
+	// A deletion writes the database, which the caller closes next.
+	e.deletes.Wait()
 }
 
 // Schedule schedules a node for deletion after the expiry duration.
@@ -531,9 +517,17 @@ func (e *EphemeralGarbageCollector) Start() {
 			}
 
 			delete(e.toBeDeleted, pd.nodeID)
-			e.mu.Unlock()
 
-			go e.deleteFunc(pd.nodeID)
+			// select picks either when both are ready; a closed collector
+			// must not start a deletion Close no longer waits for.
+			if e.closed {
+				e.mu.Unlock()
+
+				return
+			}
+
+			e.deletes.Go(func() { e.deleteFunc(pd.nodeID) })
+			e.mu.Unlock()
 		}
 	}
 }
@@ -547,7 +541,10 @@ func firstOr(def string, opt []string) string {
 	return def
 }
 
-func (hsdb *HSDatabase) CreateNodeForTest(user *types.User, hostname ...string) *types.Node {
+func (hsdb *HSDatabase) CreateNodeForTest(
+	user *types.User,
+	hostname ...string,
+) *types.Node {
 	if !testing.Testing() {
 		panic("CreateNodeForTest can only be called during tests")
 	}
@@ -570,6 +567,7 @@ func (hsdb *HSDatabase) CreateNodeForTest(user *types.User, hostname ...string) 
 	discoKey := key.NewDisco()
 
 	node := &types.Node{
+		Approved:       true,
 		MachineKey:     machineKey.Public(),
 		NodeKey:        nodeKey.Public(),
 		DiscoKey:       discoKey.Public(),
@@ -587,7 +585,10 @@ func (hsdb *HSDatabase) CreateNodeForTest(user *types.User, hostname ...string) 
 	return node
 }
 
-func (hsdb *HSDatabase) CreateRegisteredNodeForTest(user *types.User, hostname ...string) *types.Node {
+func (hsdb *HSDatabase) CreateRegisteredNodeForTest(
+	user *types.User,
+	hostname ...string,
+) *types.Node {
 	if !testing.Testing() {
 		panic("CreateRegisteredNodeForTest can only be called during tests")
 	}
@@ -617,7 +618,11 @@ func (hsdb *HSDatabase) CreateRegisteredNodeForTest(user *types.User, hostname .
 	return registeredNode
 }
 
-func (hsdb *HSDatabase) CreateNodesForTest(user *types.User, count int, hostnamePrefix ...string) []*types.Node {
+func (hsdb *HSDatabase) CreateNodesForTest(
+	user *types.User,
+	count int,
+	hostnamePrefix ...string,
+) []*types.Node {
 	if !testing.Testing() {
 		panic("CreateNodesForTest can only be called during tests")
 	}
@@ -637,7 +642,11 @@ func (hsdb *HSDatabase) CreateNodesForTest(user *types.User, count int, hostname
 	return nodes
 }
 
-func (hsdb *HSDatabase) CreateRegisteredNodesForTest(user *types.User, count int, hostnamePrefix ...string) []*types.Node {
+func (hsdb *HSDatabase) CreateRegisteredNodesForTest(
+	user *types.User,
+	count int,
+	hostnamePrefix ...string,
+) []*types.Node {
 	if !testing.Testing() {
 		panic("CreateRegisteredNodesForTest can only be called during tests")
 	}
@@ -658,7 +667,9 @@ func (hsdb *HSDatabase) CreateRegisteredNodesForTest(user *types.User, count int
 }
 
 // allocateTestIPs allocates sequential test IPs for nodes during testing.
-func (hsdb *HSDatabase) allocateTestIPs(nodeID types.NodeID) (*netip.Addr, *netip.Addr, error) {
+func (hsdb *HSDatabase) allocateTestIPs(
+	nodeID types.NodeID,
+) (*netip.Addr, *netip.Addr, error) {
 	if !testing.Testing() {
 		panic("allocateTestIPs can only be called during tests")
 	}
@@ -682,7 +693,26 @@ func (hsdb *HSDatabase) allocateTestIPs(nodeID types.NodeID) (*netip.Addr, *neti
 	ipv4 := netip.AddrFrom4([4]byte{100, 64, highByte, lowByte})
 
 	// For IPv6, use the last two bytes of the address (fd7a:115c:a1e0::high:low)
-	ipv6 := netip.AddrFrom16([16]byte{0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, highByte, lowByte})
+	ipv6 := netip.AddrFrom16(
+		[16]byte{
+			0xfd,
+			0x7a,
+			0x11,
+			0x5c,
+			0xa1,
+			0xe0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			0,
+			highByte,
+			lowByte,
+		},
+	)
 
 	return &ipv4, &ipv6, nil
 }
