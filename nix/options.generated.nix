@@ -83,6 +83,14 @@ in
     '';
     example = false;
   };
+  config_watch = lib.mkOption {
+    type = lib.types.bool;
+    default = true;
+    description = ''
+      Applies an edit of the configuration file when it is saved, without a restart: the `dns` section and the `oidc.allowed_*` lists. `dns.base_domain`, `dns.extra_records_path`, `dns.certificates`, `dns.challenge` and every other key still need a restart. A file headscale would not start with is logged and changes nothing. `SIGHUP` does the same when this is false, and for a file mounted into a container by itself, whose edits go unseen: mount its directory instead.
+    '';
+    example = false;
+  };
   noise = {
     private_key_path = lib.mkOption {
       type = t.stateFile;

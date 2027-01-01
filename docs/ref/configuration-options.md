@@ -260,6 +260,32 @@ Checks for a newer headscale release when `serve` and `version` start.
 
 Replaces `disable_check_updates` ([removed](#disable_check_updates)).
 
+## `config_watch` { #config_watch data-toc-label="config_watch" }
+
+- **Type:** [boolean](#type-boolean)
+- **Default:** `true`
+- **Env:** `HEADSCALE_CONFIG_WATCH`
+
+Applies an edit of the configuration file when it is saved, without a restart: the [`dns`](#dns) section and the `oidc.allowed_*` lists. [`dns.base_domain`](#dns.base_domain), [`dns.extra_records_path`](#dns.extra_records_path), [`dns.certificates`](#dns.certificates), [`dns.challenge`](#dns.challenge) and every other key still need a restart. A file headscale would not start with is logged and changes nothing. `SIGHUP` does the same when this is false, and for a file mounted into a container by itself, whose edits go unseen: mount its directory instead.
+
+=== "YAML"
+
+    ```yaml
+    config_watch: false
+    ```
+
+=== "Environment"
+
+    ```shell
+    export HEADSCALE_CONFIG_WATCH=false
+    ```
+
+=== "NixOS"
+
+    ```nix
+    services.headscale.settings.config_watch = false;
+    ```
+
 ## `noise` { #noise data-toc-label="noise" }
 
 The Noise protocol (TS2021) clients connect over.

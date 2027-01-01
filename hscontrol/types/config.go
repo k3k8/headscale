@@ -208,6 +208,16 @@ type Config struct { //nolint:recvcheck // MarshalJSON reads a value, so a Confi
 	// and `version` start.
 	CheckUpdates bool `koanf:"check_updates"`
 
+	// WatchConfig applies an edit of the configuration file when it is
+	// saved, without a restart: the `dns` section and the `oidc.allowed_*`
+	// lists. `dns.base_domain`, `dns.extra_records_path`,
+	// `dns.certificates`, `dns.challenge` and every other key still need a
+	// restart. A file headscale would not start with is logged and changes
+	// nothing. `SIGHUP` does the same when this is false, and for a file
+	// mounted into a container by itself, whose edits go unseen: mount its
+	// directory instead.
+	WatchConfig bool `koanf:"config_watch"`
+
 	// Noise is the Noise protocol (TS2021) clients connect over.
 	Noise NoiseConfig `koanf:"noise"`
 
@@ -340,6 +350,8 @@ type liveDNS struct {
 	mu       sync.RWMutex
 	dns      *tailcfg.DNSConfig
 	provider hsdns.Provider
+	// running is what [Config.Reload] put in force last, nil before.
+	running *Config
 }
 
 // DNSConfig is the DNS configuration clients get. To keep headscale out of
@@ -1257,7 +1269,8 @@ func (c *Config) TailcfgDNSConfig() *tailcfg.DNSConfig {
 }
 
 // StartDNS builds the DNS config clients get, from here on changed only by
-// [Config.SetExtraRecords], and keeps provider for [Config.DNSProvider].
+// [Config.SetExtraRecords] and [Config.Reload], and keeps provider for
+// [Config.DNSProvider].
 // Call it before the config is shared.
 func (c *Config) StartDNS(provider hsdns.Provider) {
 	c.dns = &liveDNS{dns: c.TailcfgDNSConfig(), provider: provider}

@@ -438,7 +438,7 @@ func (a *AuthProviderOIDC) OIDCCallbackHandler(
 
 	// The user claims are now updated from the userinfo endpoint so we can verify the user
 	// against allowed emails, email domains, and groups.
-	err = doOIDCAuthorization(a.cfg, &claims)
+	err = doOIDCAuthorization(&a.h.cfg.Running().OIDC, &claims)
 	if err != nil {
 		httpUserError(writer, err)
 		return

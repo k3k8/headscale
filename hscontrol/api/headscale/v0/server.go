@@ -189,7 +189,7 @@ func registerConfig(api huma.API, b Backend) {
 		},
 	}, needs(scope.All), nil, func(_ context.Context, in *getConfigInput) (*getConfigOutput, error) {
 		out, err := config.GenerateExample(
-			b.Cfg,
+			b.Cfg.Running(),
 			config.ExampleOptions{Docs: in.Docs, Redact: true, OmitClientOnly: true},
 		)
 		if err != nil {

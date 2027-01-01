@@ -105,6 +105,13 @@ type Headscale struct {
 
 	// ready is true from READY=1 to STOPPING=1; /ready reports it.
 	ready atomic.Bool
+
+	// configFile is the file cfg was loaded from, or "" without one;
+	// [Headscale.reloadConfig] reads it again.
+	configFile string
+	// reloadMu keeps the configuration file's watch and SIGHUP from
+	// reloading at once: an editor of the file may cause both.
+	reloadMu sync.Mutex
 }
 
 var (

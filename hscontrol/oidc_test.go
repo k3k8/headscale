@@ -1422,15 +1422,18 @@ func newOIDCBrowserWithPrefix(t *testing.T, prefix string) *oidcBrowser {
 	t.Cleanup(srv.Close)
 	publicURL := srv.URL + prefix
 
+	// As NewHeadscale wires it: a login reads the running configuration.
+	app.cfg.OIDC = types.OIDCConfig{
+		Issuer:   types.HTTPURL(idp.Issuer()),
+		ClientID: idp.ClientID,
+		Scope:    []string{"openid", "profile", "email"},
+	}
+
 	provider, err := NewAuthProviderOIDC(
 		context.Background(),
 		app,
 		publicURL,
-		&types.OIDCConfig{
-			Issuer:   types.HTTPURL(idp.Issuer()),
-			ClientID: idp.ClientID,
-			Scope:    []string{"openid", "profile", "email"},
-		},
+		&app.cfg.OIDC,
 		idp.ClientSecret,
 	)
 	require.NoError(t, err)

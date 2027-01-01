@@ -157,7 +157,7 @@ func (h *Headscale) debugHTTPServer() *http.Server {
 		"config",
 		"Current configuration",
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			out, err := config.Marshal(h.cfg, ".json")
+			out, err := config.Marshal(h.cfg.Running(), ".json")
 			if err != nil {
 				httpError(w, err)
 				return

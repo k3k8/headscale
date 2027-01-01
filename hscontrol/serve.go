@@ -56,6 +56,8 @@ func RunServer(ctx context.Context, l *config.Loaded, stdout io.Writer) error {
 		return fmt.Errorf("initializing: creating new headscale: %w", err)
 	}
 
+	app.configFile = l.File
+
 	err = app.Serve(ctx)
 	if err != nil {
 		return types.ExplainBindError(err)
@@ -292,6 +294,8 @@ func (h *Headscale) Serve(ctx context.Context) (err error) {
 	//nolint:contextcheck // the policy store has a deadline of its own, under the policy lock
 	stopReload := h.startReload(tlsBundle)
 	defer stopReload()
+
+	defer h.startConfigWatch(ctx)()
 
 	// Dependents start once every listener is bound.
 	sdNotify("READY=1")
@@ -568,9 +572,11 @@ func (h *Headscale) startExtraRecords() (func(), error) {
 	}, nil
 }
 
-// reload swaps in the TLS certificate now on disk and reloads the policy.
-// A failed step logs and keeps what was in force.
+// reload swaps in the TLS certificate now on disk, applies the configuration
+// file and reloads the policy. A failed step logs and keeps what was in force.
 func (h *Headscale) reload(tlsBundle *tlsBundle) {
+	h.reloadConfig()
+
 	if tlsBundle.Reload != nil {
 		err := tlsBundle.Reload()
 		if err != nil {
@@ -792,8 +798,9 @@ func (h *Headscale) startTasks(ctx context.Context) func() {
 	})
 }
 
-// startReload reloads the TLS certificate and the policy on SIGHUP until the
-// returned stop, which waits for a reload in progress.
+// startReload reloads the TLS certificate, the configuration file and the
+// policy on SIGHUP until the returned stop, which waits for a reload in
+// progress.
 func (h *Headscale) startReload(tlsBundle *tlsBundle) func() {
 	sighup := make(chan os.Signal, 1)
 	done := make(chan struct{})

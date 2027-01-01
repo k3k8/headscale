@@ -16,6 +16,7 @@ func Default() types.Config {
 		UnixSocket:           "/var/run/headscale/headscale.sock",
 		UnixSocketPermission: 0o770,
 		CheckUpdates:         true,
+		WatchConfig:          true,
 		Noise: types.NoiseConfig{
 			PrivateKeyPath: "/var/lib/headscale/noise_private.key",
 		},
